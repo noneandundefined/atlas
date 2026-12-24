@@ -1,0 +1,17 @@
+{
+  "id": "remote",
+  "version": "1.0.0",
+  "kind": "mcp",
+  "enabled": true,
+  "roles": ["owner"],
+  "permissions": ["mcp.repeat"],
+  "requires": [],
+  "commands": [{"name": "remote", "tool": "remote.repeat"}],
+  "tools": [{
+    "name": "remote.repeat",
+    "remote": "repeat",
+    "version": 1,
+    "input_schema": "text.json",
+    "output_schema": "text.json"
+  }]
+}

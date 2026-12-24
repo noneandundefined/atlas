@@ -1,0 +1,22 @@
+# Explicit opt-in overlay. The normal demo never loads this file.
+x-model: &model
+  ATLAS_PROVIDER_TRANSPORT: direct
+  ATLAS_MODEL_PRICES: /etc/atlas/prices.json
+  ATLAS_PROVIDER_CATALOG: /etc/atlas/providers.json
+
+services:
+  worker:
+    networks: [default, model_out]
+    environment:
+      <<: *model
+      ATLAS_CREDENTIALS_DIR: /run/atlas-credentials
+    volumes:
+      - ${ATLAS_PROVIDER_CONFIG_DIR:?provide a directory containing providers.json}:/etc/atlas:ro
+      - ${ATLAS_CREDENTIALS_DIR:?provide the worker credentials directory}:/run/atlas-credentials:ro
+  fast:
+    environment: *model
+    volumes:
+      - ${ATLAS_PROVIDER_CONFIG_DIR:?provide a directory containing providers.json}:/etc/atlas:ro
+
+networks:
+  model_out: {}

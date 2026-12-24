@@ -1,0 +1,455 @@
+#include "integrations/http.h"
+#include "core/config.h"
+
+#include <curl/curl.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+enum
+{
+    MAX_RESPONSE = 256 * 1024,
+    MAX_EVENT = 32768
+};
+
+struct transfer
+{
+    const struct http_request* request;
+    struct http_response response;
+    char* bytes;
+    size_t used;
+    size_t total;
+    bool is_json;
+    CURL* curl;
+};
+
+static long timeout(const char* key, long fallback)
+{
+    int64_t number;
+    return atlas_positive_id(getenv(key), &number) && number <= 120000 ? (long)number : fallback;
+}
+
+// Inspect the actual address selected by curl, including every DNS retry.
+// Only public IPv4 unicast is supported on the external transport.
+static curl_socket_t public_socket(void* context, curlsocktype purpose, struct curl_sockaddr* address)
+{
+    (void)context;
+    if (purpose != CURLSOCKTYPE_IPCXN || address->family != AF_INET ||
+        address->addrlen < sizeof(struct sockaddr_in))
+    {
+        return CURL_SOCKET_BAD;
+    }
+
+    struct sockaddr_in target;
+    memcpy(&target, &address->addr, sizeof(target));
+    uint32_t ip = ntohl(target.sin_addr.s_addr);
+    unsigned a = ip >> 24;
+    unsigned b = (ip >> 16) & 255;
+    unsigned c = (ip >> 8) & 255;
+
+    if (!a || a == 10 || a == 127 || a >= 224 ||
+        (a == 100 && b >= 64 && b < 128) || (a == 169 && b == 254) ||
+        (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) ||
+        (a == 192 && b == 0 && (c == 0 || c == 2)) ||
+        (a == 192 && b == 88 && c == 99) ||
+        (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) ||
+        (a == 203 && b == 0 && c == 113) || ip == 0xa83f8110 /* Azure platform endpoint */)
+    {
+        return CURL_SOCKET_BAD;
+    }
+
+    return socket(address->family, address->socktype, address->protocol);
+}
+
+static int check_cancel(void* data, curl_off_t down, curl_off_t received,
+                        curl_off_t up, curl_off_t sent)
+{
+    (void)down;
+    (void)received;
+    (void)up;
+    (void)sent;
+    struct transfer* t = data;
+
+    if (t->request->progress && !t->request->progress(t->request->context))
+    {
+        t->response.cancelled = true;
+        return 1;
+    }
+
+    return 0;
+}
+
+static size_t read_header(char* line, size_t width, size_t count, void* context)
+{
+    struct transfer* t = context;
+    size_t size = width * count;
+
+    if (t->request->session_id && size >= 15 && !strncasecmp(line, "Mcp-Session-Id:", 15))
+    {
+        size_t start = 15;
+        size_t end = size;
+        while (start < end && line[start] == ' ')
+        {
+            start++;
+        }
+        while (end > start && (line[end - 1] == '\r' || line[end - 1] == '\n'))
+        {
+            end--;
+        }
+
+        if (end == start || end - start > 256 || t->request->session_id[0])
+        {
+            return 0;
+        }
+        for (size_t i = start; i < end; i++)
+        {
+            if (line[i] < '!' || line[i] > '~')
+            {
+                return 0;
+            }
+        }
+
+        memcpy(t->request->session_id, line + start, end - start);
+        t->request->session_id[end - start] = 0;
+    }
+
+    if (size >= 17 && !strncasecmp(line, "Content-Type:", 13))
+    {
+        size_t start = 13;
+        while (start < size && line[start] == ' ')
+        {
+            start++;
+        }
+
+        t->is_json = size - start >= 16 && !strncasecmp(line + start, "application/json", 16);
+    }
+
+    if (size > 12 && !strncasecmp(line, "Retry-After:", 12))
+    {
+        size_t i = 12;
+        int delay = 0;
+
+        while (i < size && line[i] == ' ')
+        {
+            i++;
+        }
+
+        while (i < size && line[i] >= '0' && line[i] <= '9' && delay < 86400)
+        {
+            delay = delay * 10 + line[i++] - '0';
+        }
+
+        t->response.retry_after = delay;
+    }
+
+    return size;
+}
+
+static bool dispatch_line(struct transfer* t)
+{
+    if (t->used && t->bytes[t->used - 1] == '\r')
+    {
+        t->used--;
+    }
+
+    t->bytes[t->used] = '\0';
+    t->used = 0;
+
+    if (!strncmp(t->bytes, ":", 1) || !strncmp(t->bytes, "event:", 6) || !*t->bytes)
+    {
+        return true;
+    }
+
+    if (strncmp(t->bytes, "data:", 5) || t->response.complete)
+    {
+        return false;
+    }
+
+    const char* payload = t->bytes + 5;
+
+    if (*payload == ' ')
+    {
+        payload++;
+    }
+
+    if (!strcmp(payload, "[DONE]"))
+    {
+        t->response.complete = true;
+        return true;
+    }
+
+    json_t* event = json_loads(payload, JSON_REJECT_DUPLICATES, NULL);
+    if (t->request->usage)
+    {
+        t->request->usage(t->request->profile, event, &t->response.input_tokens, &t->response.output_tokens);
+    }
+
+    const char* text = t->request->decode ? t->request->decode(t->request->profile, event, &t->response.complete) : json_string_value(json_object_get(event, "delta"));
+    bool ok = text && (!*text || t->request->chunk(t->request->context, text));
+
+    json_decref(event);
+    return ok;
+}
+
+static size_t receive(char* data, size_t width, size_t count, void* context)
+{
+    struct transfer* t = context;
+    size_t length = width * count;
+
+    size_t limit = t->request->download_limit ? t->request->download_limit : MAX_RESPONSE;
+    if (length > limit - t->total ||
+        curl_easy_getinfo(t->curl, CURLINFO_RESPONSE_CODE, &t->response.status) != CURLE_OK)
+    {
+        t->response.invalid = true;
+        return 0;
+    }
+
+    t->total += length;
+
+    if (!t->request->chunk || t->response.status != 200 || t->is_json)
+    {
+        memcpy(t->bytes + t->used, data, length);
+        t->used += length;
+        return length;
+    }
+
+    for (size_t i = 0; i < length; i++)
+    {
+        if (data[i] == '\n')
+        {
+            if (!dispatch_line(t))
+            {
+                t->response.invalid = true;
+                return 0;
+            }
+        }
+        else if (t->used >= MAX_EVENT || !data[i])
+        {
+            t->response.invalid = true;
+            return 0;
+        }
+        else
+        {
+            t->bytes[t->used++] = data[i];
+        }
+    }
+
+    return length;
+}
+
+static bool multipart(curl_mime* mime, const struct http_request* request, const char* body)
+{
+    if (request->telegram_form)
+    {
+        const char* fields[] = {"chat_id", "caption", "message_thread_id", "reply_markup"};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        {
+            json_t* item = json_object_get(request->body, fields[i]);
+            if (i >= 2 && !item)
+            {
+                continue;
+            }
+
+            char* encoded = json_is_string(item) ? NULL : json_dumps(item, JSON_ENCODE_ANY | JSON_COMPACT);
+            const char* value = encoded ? encoded : json_string_value(item);
+            curl_mimepart* part = curl_mime_addpart(mime);
+            bool ok = part && value && curl_mime_name(part, fields[i]) == CURLE_OK &&
+                      curl_mime_data(part, value, CURL_ZERO_TERMINATED) == CURLE_OK;
+            free(encoded);
+            if (!ok)
+            {
+                return false;
+            }
+        }
+
+        curl_mimepart* file = curl_mime_addpart(mime);
+        return file && curl_mime_name(file, request->file_field ? request->file_field : "photo") == CURLE_OK &&
+               curl_mime_filename(file, request->file_name ? request->file_name : "cover.png") == CURLE_OK &&
+               curl_mime_data(file, request->file, request->file_size) == CURLE_OK;
+    }
+
+    curl_mimepart* metadata = curl_mime_addpart(mime);
+    curl_mimepart* file = curl_mime_addpart(mime);
+
+    return metadata && file && curl_mime_name(metadata, "payload_json") == CURLE_OK &&
+           curl_mime_data(metadata, body, CURL_ZERO_TERMINATED) == CURLE_OK &&
+           curl_mime_name(file, request->file_field ? request->file_field : "document") == CURLE_OK &&
+           curl_mime_filename(file, request->file_name ? request->file_name : "attachment.bin") == CURLE_OK &&
+           curl_mime_data(file, request->file, request->file_size) == CURLE_OK;
+}
+
+struct http_response http_post(const struct http_request* request)
+{
+    struct transfer t = {.request = request};
+    if (request->download_limit > 4 * 1024 * 1024 || (request->download_limit && request->chunk))
+    {
+        t.response.invalid = true;
+        return t.response;
+    }
+
+    t.curl = curl_easy_init();
+    t.bytes = malloc((request->download_limit ? request->download_limit : MAX_RESPONSE) + 1);
+    char* encoded = request->get || request->form ? NULL : json_dumps(request->body, JSON_COMPACT);
+    curl_mime* mime = NULL;
+    struct curl_slist* headers = NULL;
+
+    if ((!request->get && !request->form && !encoded) || !t.curl || !t.bytes)
+    {
+        goto cleanup;
+    }
+
+    if (request->authorization)
+    {
+        headers = curl_slist_append(NULL, request->authorization);
+
+        if (!headers)
+        {
+            goto cleanup;
+        }
+    }
+
+    if (request->extra_header)
+    {
+        struct curl_slist* extended = curl_slist_append(headers, request->extra_header);
+        if (!extended)
+        {
+            goto cleanup;
+        }
+
+        headers = extended;
+    }
+
+    const char* name;
+    json_t* value;
+    json_object_foreach(request->headers, name, value)
+    {
+        json_t* line = json_sprintf("%s: %s", name, json_string_value(value));
+        struct curl_slist* extended = line ? curl_slist_append(headers, json_string_value(line)) : NULL;
+        json_decref(line);
+        if (!extended)
+        {
+            goto cleanup;
+        }
+
+        headers = extended;
+    }
+
+    if (request->mcp)
+    {
+        struct curl_slist* extended = curl_slist_append(headers, "Accept: application/json, text/event-stream");
+        if (!extended)
+        {
+            goto cleanup;
+        }
+
+        headers = extended;
+        extended = curl_slist_append(headers, "MCP-Protocol-Version: 2025-11-25");
+
+        if (!extended)
+        {
+            goto cleanup;
+        }
+
+        headers = extended;
+    }
+
+    if (request->get)
+    {
+        if (curl_easy_setopt(t.curl, CURLOPT_HTTPGET, 1L))
+        {
+            goto cleanup;
+        }
+    }
+    else if (request->file)
+    {
+        mime = curl_mime_init(t.curl);
+
+        if (!mime || !multipart(mime, request, encoded) ||
+            curl_easy_setopt(t.curl, CURLOPT_MIMEPOST, mime) != CURLE_OK)
+        {
+            goto cleanup;
+        }
+    }
+    else
+    {
+        struct curl_slist* extended = curl_slist_append(headers, request->form ? "Content-Type: application/x-www-form-urlencoded" : "Content-Type: application/json");
+
+        if (!extended)
+        {
+            goto cleanup;
+        }
+
+        headers = extended;
+
+        if (curl_easy_setopt(t.curl, CURLOPT_POSTFIELDS, request->form ? request->form : encoded) != CURLE_OK)
+        {
+            goto cleanup;
+        }
+    }
+
+    CURL* curl = t.curl;
+
+    if (request->public_https &&
+        (curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4) ||
+         curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, public_socket)))
+    {
+        goto cleanup;
+    }
+
+    if ((request->method && curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, request->method)) ||
+        curl_easy_setopt(curl, CURLOPT_URL, request->url) ||
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) ||
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, request->public_https ? "https" : "http,https") ||
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) ||
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) ||
+        (request->ca_file && curl_easy_setopt(curl, CURLOPT_CAINFO, request->ca_file)) ||
+        curl_easy_setopt(curl, CURLOPT_PROXY, "") ||
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) ||
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) ||
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, timeout("CONNECT_TIMEOUT_MS", 1500)) ||
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout("REQUEST_TIMEOUT_MS", 15000)) ||
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, read_header) ||
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &t) ||
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive) ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &t) ||
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, check_cancel) ||
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &t) ||
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L))
+    {
+        goto cleanup;
+    }
+
+    t.response.transport_error = (int)curl_easy_perform(curl);
+    if (t.response.transport_error != CURLE_OK ||
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &t.response.status) != CURLE_OK)
+    {
+        t.response.status = 0;
+        goto cleanup;
+    }
+
+    if (request->download_limit)
+    {
+        t.response.download = t.bytes;
+        t.response.download_size = t.used;
+        t.bytes = NULL;
+    }
+    else if (request->chunk && t.response.status == 200 && !t.is_json)
+    {
+        t.response.invalid = !t.response.complete || t.used != 0;
+    }
+    else
+    {
+        t.response.body = json_loadb(t.bytes, t.used, JSON_REJECT_DUPLICATES, NULL);
+    }
+
+cleanup:
+    curl_easy_cleanup(t.curl);
+    curl_mime_free(mime);
+    curl_slist_free_all(headers);
+    free(encoded);
+    free(t.bytes);
+    return t.response;
+}

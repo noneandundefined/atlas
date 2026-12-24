@@ -1,0 +1,553 @@
+#include "storage/db.h"
+#include "integrations/walt/client.h"
+
+#include <curl/curl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile sig_atomic_t stopping;
+
+static void stop_requested(int signal_number)
+{
+    (void)signal_number;
+    stopping = 1;
+}
+
+struct executor
+{
+    PGconn* db;
+    struct atlas_config config;
+    struct atlas_job job;
+    struct walt_client client;
+    const char* ceiling;
+    json_int_t space;
+    json_int_t generation;
+    time_t renewed;
+    time_t deadline;
+};
+
+static const char* string(json_t* data, const char* name)
+{
+    const char* s = json_string_value(json_object_get(data, name));
+    return s ? s : "";
+}
+
+static time_t monotonic(void)
+{
+    struct timespec value;
+    return clock_gettime(CLOCK_MONOTONIC, &value) ? 0 : value.tv_sec;
+}
+
+static bool alive(void* context)
+{
+    struct executor* e = context;
+    time_t now = monotonic();
+    if (stopping || !now || now >= e->deadline)
+    {
+        return false;
+    }
+    if (!e->job.event)
+    {
+        return PQstatus(e->db) == CONNECTION_OK;
+    }
+    if (e->renewed != now)
+    {
+        if (!db_renew(e->db, &e->config, &e->job))
+        {
+            return false;
+        }
+        e->renewed = now;
+    }
+    return true;
+}
+
+static json_t* query(struct executor* e, const char* sql, const json_t* data)
+{
+    char* encoded = data ? json_dumps(data, JSON_COMPACT) : NULL;
+    if (data && !encoded)
+    {
+        return NULL;
+    }
+    const char* params[] = {getenv("TELEGRAM_BOT_ID"), getenv("OWNER_TELEGRAM_ID"), encoded};
+    PGresult* result = PQexecParams(e->db, sql, data ? 3 : 2, NULL, params, NULL, NULL, 0);
+    free(encoded);
+    json_t* value = NULL;
+    if (result && PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 1)
+    {
+        value = json_loads(PQgetvalue(result, 0, 0), JSON_REJECT_DUPLICATES, NULL);
+    }
+
+    PQclear(result);
+    return value;
+}
+
+static json_t* failure(struct walt_client* c)
+{
+    const char* code = "unavailable";
+    if (c->restricted)
+    {
+        code = "restricted";
+    }
+    else if (c->revoked)
+    {
+        code = "revoked";
+    }
+    else if (c->incompatible)
+    {
+        code = "schema";
+    }
+    else if (c->client_id && !c->authorized)
+    {
+        code = "pending";
+    }
+
+    if (c->revoked || c->restricted || !c->client_id)
+    {
+        walt_clear(c, false);
+    }
+    return json_pack("{s:s}", "error", code);
+}
+
+static bool observe(struct executor* e, const char* symbol, json_t* snapshot)
+{
+    json_t* params = json_pack("{s:I,s:I,s:s,s:O}", "space", e->space, "generation", e->generation,
+                               "symbol", symbol, "snapshot", snapshot ? snapshot : json_null());
+    json_t* result = params ? query(e, "SELECT walt_observe($1,$2,$3)", params) : NULL;
+    json_decref(params);
+
+    bool ok = json_is_true(json_object_get(result, "ok"));
+    json_decref(result);
+    return ok;
+}
+
+// Poll only positions already linked to this fixture grant. A poll does
+// not own a Telegram job, and never holds a database lock during a read.
+static void monitor(struct executor* e)
+{
+    struct walt_client* c = &e->client;
+    if (!c->fixture || !c->authorized || !e->space)
+    {
+        return;
+    }
+
+    json_t* params = json_pack("{s:I,s:I}", "space", e->space, "generation", e->generation);
+    json_t* due = params ? query(e, "SELECT walt_due($1,$2,$3)", params) : NULL;
+    json_decref(params);
+
+    const char* symbol = string(due, "symbol");
+    if (*symbol)
+    {
+        e->deadline = monotonic() + 10;
+        json_t* snapshot = walt_read(c, symbol);
+        if (!observe(e, symbol, snapshot))
+        {
+            fputs("{\"service\":\"trade-executor\",\"event\":\"protection_check_failed\"}\n", stderr);
+        }
+        json_decref(snapshot);
+        if (c->restricted || c->revoked)
+        {
+            walt_clear(c, false);
+        }
+    }
+    json_decref(due);
+}
+
+static json_t* reconcile(struct executor* e, json_t* snapshot)
+{
+    json_t* input = json_pack("{s:I,s:O}", "job", (json_int_t)e->job.id,
+                              "snapshot", snapshot ? snapshot : json_null());
+    json_t* report = input ? query(e, "SELECT walt_reconcile($1,$2,$3)", input) : NULL;
+    json_decref(input);
+    return report;
+}
+
+static json_t* execute(struct executor* e)
+{
+    struct walt_client* c = &e->client;
+    // The intent is already committed as unknown. Even an interrupted or
+    // malformed response must never put this capability back in circulation.
+    walt_execute(c);
+    json_t* snapshot = NULL;
+    if (!c->revoked && !c->restricted && alive(e))
+    {
+        snapshot = walt_read(c, string(e->job.event, "symbol"));
+    }
+    json_t* result = reconcile(e, snapshot);
+    json_decref(snapshot);
+    if (c->restricted || c->revoked)
+    {
+        walt_clear(c, false);
+    }
+    return result;
+}
+
+static bool remember(struct executor* e, json_t* check, json_t* result, bool inspecting)
+{
+    bool app = json_is_true(json_object_get(result, "requiresConfirmation"));
+    json_t* expiry = json_object_get(result, "expiresAt");
+    if (!json_is_integer(expiry) || json_object_set(check, "expiresAt", expiry))
+    {
+        return false;
+    }
+
+    if (app)
+    {
+        if (!*string(result, "intentId") || (inspecting && strcmp(string(result, "status"), "pending")) ||
+            json_object_set_new(check, "app_required", json_true()))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        // Only accept the supported fixture warning and the exact reviewed
+        // fields. Never project remote free text or the capability into SQL.
+        json_t* warnings = json_object_get(result, "warnings");
+        if ((inspecting && strcmp(string(result, "status"), "confirmed")) ||
+            !*string(result, "confirmationToken") || !*string(result, "operationId") ||
+            !json_is_true(json_object_get(result, "checksPassed")) ||
+            !json_equal(json_object_get(result, "summary"), json_object_get(check, "arguments")) ||
+            json_array_size(warnings) != 1 || !json_is_string(json_array_get(warnings, 0)) ||
+            strcmp(json_string_value(json_array_get(warnings, 0)), "demo"))
+        {
+            return false;
+        }
+    }
+
+    struct walt_client* c = &e->client;
+    json_decref(c->prepared);
+    c->prepared = json_incref(result);
+    c->preview_job = e->job.id;
+    return true;
+}
+
+static json_t* prepare(struct executor* e, json_t* snapshot)
+{
+    struct walt_client* c = &e->client;
+    json_t* input = json_pack("{s:I,s:I,s:O,s:I,s:s,s:b}", "job", (json_int_t)e->job.id,
+                              "attempt", (json_int_t)e->job.attempt, "snapshot", snapshot,
+                              "preview", c->preview_job, "order", string(c->prepared, "operationId"),
+                              "executable", walt_executable(c));
+    json_t* check = input ? query(e, "SELECT walt_gate($1,$2,$3)", input) : NULL;
+    json_decref(input);
+
+    if (json_is_true(json_object_get(check, "execute")))
+    {
+        json_decref(check);
+        return execute(e);
+    }
+
+    json_t* args = json_object_get(check, "arguments");
+    if (!args)
+    {
+        return check;
+    }
+
+    bool inspecting = json_is_true(json_object_get(check, "inspect"));
+    json_t* result = inspecting ? walt_inspect(c) : walt_prepare(c, args);
+    if (!result)
+    {
+        json_decref(check);
+        return failure(c);
+    }
+
+    bool valid = remember(e, check, result, inspecting);
+    bool declined = inspecting && !strcmp(string(result, "status"), "declined");
+    json_decref(result);
+    if (!valid)
+    {
+        json_decref(check);
+        return json_pack("{s:s}", "error", declined ? "declined" : "preview");
+    }
+    return check;
+}
+
+static json_t* process(struct executor* e)
+{
+    json_t* plan = e->job.event;
+    struct walt_client* c = &e->client;
+    const char* op = string(plan, "op");
+    json_int_t space = json_integer_value(json_object_get(plan, "space"));
+    json_int_t generation = json_integer_value(json_object_get(plan, "generation"));
+    if (!strcmp(e->ceiling, "off"))
+    {
+        return json_pack("{s:s}", "error", "off");
+    }
+    if (!strcmp(e->ceiling, "paper"))
+    {
+        return json_pack("{s:s}", "error", "paper");
+    }
+    if (e->space == space && e->generation != generation)
+    {
+        walt_clear(c, false);
+    }
+    if (c->client_id && e->space != space)
+    {
+        return json_pack("{s:s}", "error", "scope");
+    }
+
+    bool trade = !strcmp(op, "trade");
+    if (!strcmp(op, "disconnect") || !strcmp(op, "off") || !strcmp(op, "paper"))
+    {
+        walt_clear(c, true);
+        return json_pack("{s:b}", "disconnected", 1);
+    }
+    if (!strcmp(op, "connect") || trade)
+    {
+        if (trade && (!c->fixture || !c->authorized || c->trading ||
+                      (strcmp(e->ceiling, "confirm") && strcmp(e->ceiling, "auto")) ||
+                      !json_is_true(json_object_get(plan, "policy"))))
+        {
+            return json_pack("{s:s}", "error", "trade_denied");
+        }
+        walt_clear(c, true);
+        e->space = space;
+        e->generation = generation;
+        json_t* message = walt_connect(c, trade);
+        if (message)
+        {
+            if (json_object_get(message, "link"))
+            {
+                return message;
+            }
+            json_decref(message);
+            if (!c->restricted)
+            {
+                c->revoked = true;
+            }
+            return failure(c);
+        }
+    }
+
+    if (!c->client_id)
+    {
+        return json_pack("{s:s}", "error", "disconnected");
+    }
+    if (!strcmp(op, "preview") && (!c->trading || !c->fixture))
+    {
+        return json_pack("{s:s}", "error", "trade_denied");
+    }
+    json_t* snapshot = walt_read(c, string(plan, "symbol"));
+    if (c->fixture && !observe(e, string(plan, "symbol"), snapshot))
+    {
+        json_decref(snapshot);
+        return failure(c);
+    }
+    if (!snapshot)
+    {
+        return failure(c);
+    }
+
+    if (!strcmp(op, "reconcile") && c->fixture)
+    {
+        json_t* report = reconcile(e, snapshot);
+        json_decref(snapshot);
+        return report;
+    }
+    if (!strcmp(op, "preview"))
+    {
+        json_t* data = prepare(e, snapshot);
+        json_decref(snapshot);
+        return data ? data : failure(c);
+    }
+
+    return json_pack("{s:o,s:b}", "snapshot", snapshot, "trade", c->trading);
+}
+
+static bool handle(struct executor* e)
+{
+    e->job.id = json_integer_value(json_object_get(e->job.event, "job"));
+    e->job.attempt = json_integer_value(json_object_get(e->job.event, "attempt"));
+    e->renewed = 0;
+    e->deadline = monotonic() + 40;
+    if (!alive(e))
+    {
+        return false;
+    }
+
+    json_t* data = process(e);
+    json_t* reply = data ? json_pack("{s:o,s:b}", "walt_response", data, "fixture", e->client.fixture) : NULL;
+    bool ok = reply && alive(e) && db_finish(e->db, &e->config, &e->job, reply);
+    json_decref(reply);
+    if (!ok && (!strcmp(string(e->job.event, "op"), "connect") ||
+                !strcmp(string(e->job.event, "op"), "trade")))
+    {
+        walt_clear(&e->client, false);
+    }
+    return ok;
+}
+
+static bool configure(struct executor* e)
+{
+    const char* transport = getenv("WALT_TRANSPORT");
+    e->ceiling = getenv("TRADING_MODE");
+    if (!e->ceiling)
+    {
+        e->ceiling = "off";
+    }
+
+    e->client.fixture = !transport || !strcmp(transport, "fixture");
+    e->client.context = e;
+    e->client.alive = alive;
+    e->config.lease_seconds = "12";
+    e->config.button_ttl = "180";
+    e->config.queue_limit = getenv("JOB_QUEUE_LIMIT");
+    if (!e->config.queue_limit)
+    {
+        e->config.queue_limit = "1000";
+    }
+    int64_t capacity;
+    bool safe = !strcmp(e->ceiling, "off") || !strcmp(e->ceiling, "paper") || !strcmp(e->ceiling, "readonly");
+    bool demo = e->client.fixture && (!strcmp(e->ceiling, "confirm") || !strcmp(e->ceiling, "auto"));
+    return (safe || demo) && (e->client.fixture || !strcmp(transport, "direct")) &&
+           atlas_positive_id(getenv("TELEGRAM_BOT_ID"), &e->config.bot_id) &&
+           atlas_positive_id(getenv("OWNER_TELEGRAM_ID"), &e->config.owner_id) &&
+           atlas_positive_id(e->config.queue_limit, &capacity) && capacity <= 1000000;
+}
+
+static PGconn* acquire(struct executor* e)
+{
+    PGconn* db = db_open();
+    if (!db)
+    {
+        return NULL;
+    }
+
+    const char* ids[] = {getenv("TELEGRAM_BOT_ID"), getenv("OWNER_TELEGRAM_ID")};
+    PGresult* r = PQexecParams(db, "SELECT walt_start($1,$2)", 2, NULL, ids, NULL, NULL, 0);
+    bool acquired = r && PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 &&
+                    !strcmp(PQgetvalue(r, 0, 0), "t");
+    PQclear(r);
+    if (!acquired)
+    {
+        PQfinish(db);
+        return NULL;
+    }
+
+    walt_clear(&e->client, false);
+    return db;
+}
+
+static bool heartbeat(struct executor* e)
+{
+    char space[32];
+    char generation[32];
+    char preview[32];
+    int n = snprintf(space, sizeof(space), "%lld", (long long)e->space);
+    int m = snprintf(generation, sizeof(generation), "%lld", (long long)e->generation);
+    int k = snprintf(preview, sizeof(preview), "%lld", (long long)e->client.preview_job);
+    if (n <= 0 || (size_t)n >= sizeof(space) || m <= 0 || (size_t)m >= sizeof(generation) ||
+        k <= 0 || (size_t)k >= sizeof(preview))
+    {
+        return false;
+    }
+
+    const char* args[] = {getenv("TELEGRAM_BOT_ID"), getenv("OWNER_TELEGRAM_ID"),
+                          e->config.queue_limit, e->ceiling, space, generation, preview};
+    const char* sql = "SELECT walt_pulse($1,$2,$3,$4,$5,$6),"
+                      "EXISTS (SELECT FROM walt_previews WHERE job_id=$7 AND space_id=$5 "
+                      "AND state='waiting_approval' AND expires_at>clock_timestamp())";
+    PGresult* r = PQexecParams(e->db, sql, 7, NULL, args, NULL, NULL, 0);
+    bool ok = r && PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1;
+    if (ok && strcmp(PQgetvalue(r, 0, 1), "t"))
+    {
+        // Keep only the public revision for a possible request to renew.
+        json_decref(e->client.prepared);
+        e->client.prepared = NULL;
+    }
+    if (ok && strcmp(PQgetvalue(r, 0, 0), "t"))
+    {
+        walt_clear(&e->client, false);
+        e->space = 0;
+        e->generation = 0;
+    }
+    PQclear(r);
+    return ok;
+}
+
+static void run(struct executor* e)
+{
+    time_t pulse = 0;
+    while (!stopping)
+    {
+        if (!e->db)
+        {
+            e->db = acquire(e);
+            pulse = 0;
+        }
+        time_t now = monotonic();
+        if (e->db && now != pulse)
+        {
+            pulse = now;
+            if (!heartbeat(e))
+            {
+                fputs("{\"service\":\"trade-executor\",\"event\":\"pulse_failed\"}\n", stderr);
+                PQfinish(e->db);
+                e->db = NULL;
+            }
+            else
+            {
+                monitor(e);
+            }
+        }
+
+        if (e->db)
+        {
+            e->job.event = query(e, "SELECT walt_claim($1,$2)", NULL);
+            if (e->job.event)
+            {
+                if (!handle(e))
+                {
+                    fputs("{\"service\":\"trade-executor\",\"event\":\"not_completed\"}\n", stderr);
+                }
+                db_job_free(&e->job);
+                e->job = (struct atlas_job){0};
+                continue;
+            }
+
+            if (PQstatus(e->db) != CONNECTION_OK)
+            {
+                PQfinish(e->db);
+                e->db = NULL;
+            }
+        }
+
+        struct timespec delay = {.tv_sec = e->db ? 0 : 1, .tv_nsec = 120000000};
+        nanosleep(&delay, NULL);
+    }
+}
+
+int main(void)
+{
+    struct executor e = {0};
+    struct sigaction action = {.sa_handler = stop_requested};
+    if (!configure(&e) || sigemptyset(&action.sa_mask) || sigaction(SIGTERM, &action, NULL) ||
+        sigaction(SIGINT, &action, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR ||
+        curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+    {
+        return EXIT_FAILURE;
+    }
+    chttpx_app_t app;
+    bool direct = !e.client.fixture && !strcmp(e.ceiling, "readonly");
+    if (direct && cHTTPX_AppInit(&app) != cHTTPX_OK)
+    {
+        curl_global_cleanup();
+        return EXIT_FAILURE;
+    }
+    bool ready = !direct || walt_listen(&app);
+    if (ready)
+    {
+        run(&e);
+    }
+    if (direct)
+    {
+        cHTTPX_AppShutdown(&app);
+    }
+
+    walt_clear(&e.client, false);
+    PQfinish(e.db);
+    curl_global_cleanup();
+    return ready ? EXIT_SUCCESS : EXIT_FAILURE;
+}

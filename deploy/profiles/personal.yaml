@@ -1,0 +1,33 @@
+x-profile: &profile
+  OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:?set the numeric owner ID}
+  TELEGRAM_BOT_ID: ${TELEGRAM_BOT_ID:?set the numeric bot ID}
+  TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:?set a webhook secret}
+  TELEGRAM_TRANSPORT: direct
+  PUBLISH_MODE: draft
+  EXTERNAL_WRITES: "false"
+  TRADING_MODE: "off"
+  ATLAS_MARKET_TRANSPORT: fixture
+  ATLAS_FEED_TRANSPORT: direct
+
+x-sender: &sender
+  networks: [default, model_out]
+  secrets: [telegram_token]
+  environment:
+    <<: *profile
+    TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_token
+
+services:
+  gateway:
+    environment: *profile
+  scheduler:
+    environment: *profile
+  worker: *sender
+  fast: *sender
+  trade-executor:
+    environment:
+      TRADING_MODE: "off"
+      WALT_TRANSPORT: fixture
+
+secrets:
+  telegram_token:
+    file: ${ATLAS_BOT_TOKEN_PATH:?set the absolute path of the Telegram token file}

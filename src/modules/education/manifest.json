@@ -1,0 +1,47 @@
+{
+  "id": "education",
+  "version": "1.0.0",
+  "kind": "native",
+  "enabled": true,
+  "roles": [
+    "owner"
+  ],
+  "permissions": [
+    "text.read"
+  ],
+  "requires": [],
+  "commands": [
+    {
+      "name": "study",
+      "tool": "education.generate_lesson"
+    },
+    {
+      "name": "quiz",
+      "tool": "education.generate_quiz"
+    },
+    {
+      "name": "course",
+      "tool": "education.generate_course"
+    }
+  ],
+  "tools": [
+    {
+      "name": "education.generate_lesson",
+      "version": 1,
+      "input_schema": "input.json",
+      "output_schema": "output.json"
+    },
+    {
+      "name": "education.generate_quiz",
+      "version": 1,
+      "input_schema": "input.json",
+      "output_schema": "output.json"
+    },
+    {
+      "name": "education.generate_course",
+      "version": 1,
+      "input_schema": "input.json",
+      "output_schema": "output.json"
+    }
+  ]
+}

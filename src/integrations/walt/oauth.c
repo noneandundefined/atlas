@@ -1,0 +1,399 @@
+#include "integrations/walt/client.h"
+
+#include <curl/curl.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define REAL_ORIGIN "https://wallettg.net"
+#define REAL_PATH "/bot-relay/public-api"
+#define DEMO_ORIGIN "http://emulator:8090/walt"
+#define CALLBACK "http://127.0.0.1:8765/callback"
+
+// The HTTP callback only copies a single code. All token exchange and
+// discovery run in the executor loop, never on a request thread.
+static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+
+static struct
+{
+    char state[65];
+    char verifier[65];
+    char code[2049];
+    time_t deadline;
+    bool denied;
+} pending;
+
+static const char* field(json_t* data, const char* key)
+{
+    const char* value = json_string_value(json_object_get(data, key));
+    return value ? value : "";
+}
+
+static void callback(chttpx_request_t* request, chttpx_response_t* response)
+{
+    const char* state = cHTTPX_Query(request, "state");
+    const char* code = cHTTPX_Query(request, "code");
+    const char* issuer = cHTTPX_Query(request, "iss");
+    const char* error = cHTTPX_Query(request, "error");
+
+    pthread_mutex_lock(&guard);
+    bool valid = state && *state && pending.deadline > time(NULL) && !pending.code[0] &&
+                 !pending.denied && !strcmp(pending.state, state) &&
+                 (!issuer || !strcmp(issuer, REAL_ORIGIN REAL_PATH));
+    if (valid && error)
+    {
+        pending.denied = true;
+        valid = false;
+    }
+    if (valid && code && *code && strlen(code) < sizeof(pending.code))
+    {
+        memcpy(pending.code, code, strlen(code) + 1);
+    }
+    else
+    {
+        valid = false;
+    }
+
+    pthread_mutex_unlock(&guard);
+    *response = cHTTPX_ResJson(valid ? 200 : 400, "{\"accepted\":%s}", valid ? "true" : "false");
+}
+
+bool walt_listen(chttpx_app_t* app)
+{
+    chttpx_config_t http = cHTTPX_DefaultConfig();
+    http.port = 8765;
+    http.network_mode = cHTTPX_NETWORK_IPV4;
+    http.log_level = cHTTPX_LOG_OFF;
+    http.max_body_size = 4096;
+    http.max_upload_size = http.max_body_size;
+    chttpx_serv_t* server = cHTTPX_AppServerBind(app, "oauth", &http, "0.0.0.0");
+    if (!server)
+    {
+        return false;
+    }
+
+    chttpx_router_t router = cHTTPX_RoutePathPrefix(server, "");
+    return cHTTPX_Get(&router, "/callback", callback) && cHTTPX_AppStart(app) == cHTTPX_OK;
+}
+
+json_t* walt_request(struct walt_client* c, struct http_request* request)
+{
+    if (!c->alive(c->context))
+    {
+        return NULL;
+    }
+
+    request->public_https = !c->fixture;
+    request->progress = c->alive;
+    request->context = c->context;
+    struct http_response r = http_post(request);
+    if (r.status == 404 && request->mcp && c->session[0])
+    {
+        c->lost_session = true;
+    }
+    if (r.status == 451 || r.status == 403)
+    {
+        c->restricted = true;
+    }
+    if (r.status == 401 || !strcmp(field(r.body, "error"), "invalid_grant"))
+    {
+        c->revoked = true;
+    }
+    if (r.status == 202 && !r.body && request->mcp)
+    {
+        return json_true();
+    }
+    if (r.transport_error || r.invalid || r.cancelled || (r.status != 200 && r.status != 201))
+    {
+        json_decref(r.body);
+        return NULL;
+    }
+    return r.body;
+}
+
+static json_t* get(struct walt_client* c, const char* address)
+{
+    struct http_request r = {.get = true, .url = address};
+    return walt_request(c, &r);
+}
+
+static bool contains(json_t* list, const char* expected)
+{
+    size_t i;
+    json_t* item;
+    json_array_foreach(list, i, item)
+    {
+        if (json_is_string(item) && !strcmp(json_string_value(item), expected))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool endpoint(struct walt_client* c, const char* name)
+{
+    const char* url = field(c->discovery, name);
+    const char* origin = c->fixture ? DEMO_ORIGIN : REAL_ORIGIN;
+    size_t n = strlen(origin);
+    return !strncmp(url, origin, n) && url[n] == '/' && strlen(url) < 512 && !strstr(url, "..") &&
+           strspn(url + n, "/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.") == strlen(url + n);
+}
+
+static bool discover(struct walt_client* c)
+{
+    c->endpoint = c->fixture ? DEMO_ORIGIN "/mcp" : REAL_ORIGIN REAL_PATH "/mcp";
+    c->issuer = c->fixture ? DEMO_ORIGIN : REAL_ORIGIN REAL_PATH;
+    json_t* resource = get(c, c->fixture ? DEMO_ORIGIN "/.well-known/oauth-protected-resource/mcp"
+                                         : REAL_ORIGIN "/.well-known/oauth-protected-resource" REAL_PATH "/mcp");
+    bool valid = !strcmp(field(resource, "resource"), c->endpoint) &&
+                 contains(json_object_get(resource, "authorization_servers"), c->issuer);
+    json_decref(resource);
+    if (!valid)
+    {
+        return false;
+    }
+
+    c->discovery = get(c, c->fixture ? DEMO_ORIGIN "/.well-known/oauth-authorization-server"
+                                     : REAL_ORIGIN "/.well-known/oauth-authorization-server" REAL_PATH);
+    json_t* scopes = json_object_get(c->discovery, "scopes_supported");
+    if (strcmp(field(c->discovery, "issuer"), c->issuer) ||
+        !contains(json_object_get(c->discovery, "code_challenge_methods_supported"), "S256") ||
+        (scopes && !contains(scopes, c->trading ? WALT_TRADE : WALT_READ)) ||
+        !endpoint(c, "registration_endpoint") || !endpoint(c, "authorization_endpoint") ||
+        !endpoint(c, "token_endpoint"))
+    {
+        return false;
+    }
+
+    json_t* body = json_pack("{s:[s],s:s,s:s,s:[s,s],s:[s]}", "redirect_uris", CALLBACK,
+                             "client_name", "Atlas", "token_endpoint_auth_method", "none",
+                             "grant_types", "authorization_code", "refresh_token", "response_types", "code");
+    struct http_request r = {.url = field(c->discovery, "registration_endpoint"), .body = body};
+    json_t* response = body ? walt_request(c, &r) : NULL;
+    json_decref(body);
+    if (*field(response, "client_id") && !json_object_get(response, "client_secret") &&
+        (!json_object_get(response, "token_endpoint_auth_method") ||
+         !strcmp(field(response, "token_endpoint_auth_method"), "none")))
+    {
+        c->client_id = json_incref(json_object_get(response, "client_id"));
+    }
+    json_decref(response);
+    return c->client_id != NULL;
+}
+
+static json_t* form(json_t* fields)
+{
+    json_t* output = json_string("");
+    const char* key;
+    json_t* value;
+    json_object_foreach(fields, key, value)
+    {
+        const char* s = json_string_value(value);
+        char* escaped = s && *s && strlen(s) <= 8192 ? curl_easy_escape(NULL, s, 0) : NULL;
+        json_t* next = escaped && output ? json_sprintf("%s%s%s=%s", json_string_value(output),
+                                                        json_string_length(output) ? "&" : "", key, escaped)
+                                         : NULL;
+        curl_free(escaped);
+        json_decref(output);
+        output = next;
+    }
+    return output;
+}
+
+// Takes ownership of fields. Client authentication is 'none'. In particular,
+// refresh uses exactly the three fields required by Walt.
+static json_t* submit(struct walt_client* c, const char* name, json_t* fields)
+{
+    json_t* encoded = fields ? form(fields) : NULL;
+    json_decref(fields);
+    struct http_request r = {.url = field(c->discovery, name), .form = json_string_value(encoded)};
+    json_t* response = encoded ? walt_request(c, &r) : NULL;
+    json_decref(encoded);
+    return response;
+}
+
+static bool exchange(struct walt_client* c, json_t* fields)
+{
+    json_t* tokens = submit(c, "token_endpoint", fields);
+    const char* scope = c->trading ? WALT_TRADE : WALT_READ;
+    json_int_t ttl = json_integer_value(json_object_get(tokens, "expires_in"));
+    const char* token = field(tokens, "access_token");
+    if (tokens && c->tokens && !json_object_get(tokens, "refresh_token"))
+    {
+        if (json_object_set(tokens, "refresh_token", json_object_get(c->tokens, "refresh_token")))
+        {
+            json_decref(tokens);
+            return false;
+        }
+    }
+
+    if (strcasecmp(field(tokens, "token_type"), "Bearer") || strcmp(field(tokens, "scope"), scope) ||
+        !*token || strlen(token) > 8192 || !*field(tokens, "refresh_token") ||
+        strspn(token, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~+/=") != strlen(token) ||
+        ttl < 1 || ttl > 86400)
+    {
+        c->revoked = c->revoked || tokens != NULL;
+        json_decref(tokens);
+        return false;
+    }
+
+    json_decref(c->tokens);
+    c->tokens = tokens;
+    c->expiry = time(NULL) + ttl;
+    c->authorized = true;
+    return true;
+}
+
+bool walt_authorize(struct walt_client* c)
+{
+    if (c->authorized && c->expiry > time(NULL) + 10)
+    {
+        return true;
+    }
+    if (c->tokens)
+    {
+        return exchange(c, json_pack("{s:s,s:O,s:s}", "grant_type", "refresh_token", "client_id", c->client_id,
+                                     "refresh_token", field(c->tokens, "refresh_token")));
+    }
+
+    pthread_mutex_lock(&guard);
+    json_t* fields = NULL;
+    if (pending.code[0] && pending.deadline > time(NULL) && !pending.denied)
+    {
+        fields = json_pack("{s:s,s:O,s:s,s:s,s:s,s:s}", "grant_type", "authorization_code",
+                           "client_id", c->client_id, "redirect_uri", CALLBACK, "resource", c->endpoint,
+                           "code", pending.code, "code_verifier", pending.verifier);
+    }
+    if (pending.denied || pending.deadline <= time(NULL))
+    {
+        c->revoked = true;
+    }
+    if (fields || c->revoked)
+    {
+        OPENSSL_cleanse(&pending, sizeof(pending));
+    }
+    pthread_mutex_unlock(&guard);
+    return fields && exchange(c, fields);
+}
+
+static bool encode(char out[65], const unsigned char* input, int size)
+{
+    int n = EVP_EncodeBlock((unsigned char*)out, input, size);
+    if (n <= 0 || n > 64)
+    {
+        return false;
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        if (out[i] == '=')
+        {
+            out[i] = 0;
+            break;
+        }
+        if (out[i] == '+')
+        {
+            out[i] = '-';
+        }
+        if (out[i] == '/')
+        {
+            out[i] = '_';
+        }
+    }
+    return true;
+}
+
+static json_t* challenge(struct walt_client* c)
+{
+    unsigned char bytes[96];
+    unsigned char hash[32];
+    unsigned int length = 0;
+    char check[65];
+    if (RAND_bytes(bytes, sizeof(bytes)) != 1 || !encode(pending.verifier, bytes, 48) ||
+        !encode(pending.state, bytes + 48, 48) ||
+        EVP_Digest(pending.verifier, 64, hash, &length, EVP_sha256(), NULL) != 1 ||
+        length != sizeof(hash) || !encode(check, hash, 32))
+    {
+        OPENSSL_cleanse(bytes, sizeof(bytes));
+        return NULL;
+    }
+
+    OPENSSL_cleanse(bytes, sizeof(bytes));
+    pending.deadline = time(NULL) + 180;
+    return json_pack("{s:s,s:O,s:s,s:s,s:s,s:s,s:s,s:s}", "response_type", "code", "client_id", c->client_id,
+                     "resource", c->endpoint, "redirect_uri", CALLBACK, "scope", c->trading ? WALT_TRADE : WALT_READ,
+                     "state", pending.state, "code_challenge_method", "S256", "code_challenge", check);
+}
+
+json_t* walt_connect(struct walt_client* c, bool trading)
+{
+    c->trading = trading;
+    if ((trading && !c->fixture) || !discover(c))
+    {
+        return json_pack("{s:s}", "error", "discovery");
+    }
+
+    pthread_mutex_lock(&guard);
+    json_t* params = challenge(c);
+    pthread_mutex_unlock(&guard);
+    if (!params)
+    {
+        return json_pack("{s:s}", "error", "pkce");
+    }
+
+    if (!c->fixture)
+    {
+        json_t* query = form(params);
+        json_decref(params);
+        json_t* link = query ? json_sprintf("%s?%s", field(c->discovery, "authorization_endpoint"),
+                                            json_string_value(query))
+                             : NULL;
+        json_decref(query);
+        return json_pack("{s:o}", "link", link);
+    }
+
+    // Only the isolated emulator can substitute an OAuth consent screen.
+    struct http_request r = {.url = field(c->discovery, "authorization_endpoint"), .body = params};
+    json_t* reply = walt_request(c, &r);
+    json_decref(params);
+    const char* code = field(reply, "code");
+    pthread_mutex_lock(&guard);
+    if (!strcmp(pending.state, field(reply, "state")) && *code && strlen(code) < sizeof(pending.code))
+    {
+        memcpy(pending.code, code, strlen(code) + 1);
+    }
+    pthread_mutex_unlock(&guard);
+    json_decref(reply);
+    return walt_authorize(c) ? NULL : json_pack("{s:s}", "error", "grant");
+}
+
+void walt_clear(struct walt_client* c, bool revoke)
+{
+    if (revoke && c->tokens && endpoint(c, "revocation_endpoint"))
+    {
+        const char* types[] = {"refresh_token", "access_token"};
+        for (size_t i = 0; i < 2; i++)
+        {
+            json_decref(submit(c, "revocation_endpoint",
+                               json_pack("{s:O,s:s,s:s}", "client_id", c->client_id, "token_type_hint",
+                                         types[i], "token", field(c->tokens, types[i]))));
+        }
+    }
+
+    pthread_mutex_lock(&guard);
+    OPENSSL_cleanse(&pending, sizeof(pending));
+    pthread_mutex_unlock(&guard);
+    json_decref(c->tokens);
+    json_decref(c->discovery);
+    json_decref(c->client_id);
+    json_decref(c->prepared);
+    json_decref(c->catalog);
+    *c = (struct walt_client){.fixture = c->fixture, .alive = c->alive, .context = c->context};
+}

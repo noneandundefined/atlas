@@ -1,0 +1,12 @@
+# Optional network for a separately authorized read-only OAuth deployment.
+# The other Atlas services never receive this network or a Walt grant.
+services:
+  trade-executor:
+    environment:
+      WALT_TRANSPORT: direct
+      TRADING_MODE: ${TRADING_MODE:-off}
+    ports:
+      - "127.0.0.1:8765:8765"
+    networks: [default, walt_egress]
+networks:
+  walt_egress: {}

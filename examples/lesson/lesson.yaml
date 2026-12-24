@@ -1,0 +1,18 @@
+id: lesson.preview
+version: 1
+steps:
+  - id: skipped
+    tool: echo.repeat
+    when: false
+    args:
+      text: "unused"
+  - id: first
+    tool: echo.repeat
+    args:
+      text: "$input.text"
+  - id: second
+    tool: echo.repeat
+    args:
+      text: "$steps.first.text"
+output:
+  text: "$steps.second.text"

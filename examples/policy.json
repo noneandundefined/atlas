@@ -1,0 +1,19 @@
+{
+  "trusted_native": ["echo", "education"],
+  "grants": {
+    "echo": ["text.read"],
+    "lesson": ["text.read"],
+    "remote": ["mcp.repeat"],
+    "education": ["text.read"]
+  },
+  "owner_permissions": ["text.read", "mcp.repeat"],
+  "mcp_servers": {
+    "remote": {"endpoint": "http://emulator:8090/mcp", "tools": ["repeat"], "permissions": ["mcp.repeat"]}
+  },
+  "mcp_tools": ["repeat"],
+  "preview_tools": ["echo.repeat", "education.generate_lesson", "education.generate_quiz", "education.generate_course"],
+  "automation_tools": ["echo.repeat", "lesson.preview"],
+  "personal_tools": ["echo.repeat", "lesson.preview", "education.generate_lesson"],
+  "model_tools": ["echo.repeat", "lesson.preview"],
+  "connection_permissions": ["mcp.repeat"]
+}

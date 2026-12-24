@@ -1,0 +1,15 @@
+python3
+python3-defusedxml
+python3-docx
+python3-pil
+python3-reportlab
+python3-xlsxwriter
+python3-soundfile
+python3-numpy
+libseccomp2
+libstdc++6
+fonts-dejavu-core
+poppler-utils
+tesseract-ocr
+tesseract-ocr-rus
+tesseract-ocr-eng

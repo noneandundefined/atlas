@@ -1,0 +1,12 @@
+{
+  "title": "Atlas • Материалы",
+  "font": "DejaVu Sans",
+  "accent": "#40E2B9",
+  "ink": "#102640",
+  "paper": "#F2F6F7",
+  "max_pages": 20,
+  "max_entries": 250,
+  "max_unpacked": 16777216,
+  "max_pixels": 12000000,
+  "max_audio_seconds": 90
+}

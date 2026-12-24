@@ -1,0 +1,9 @@
+{
+  "github": {"repo":"atlas/demo","project":"DEMO_PROJECT","field":"DEMO_FIELD","idea":"IDEA","planned":"PLAN","doing":"DO","done":"DONE"},
+  "notion": {"source":"DEMO_SOURCE","idea":"Идеи","planned":"Запланировано","doing":"В работе","done":"Готово"},
+  "trello": {"idea":"list1","planned":"list2","doing":"list3","done":"list4"},
+  "calendar": {"calendar":"primary"},
+  "sheets": {"sheet":"example"},
+  "drive": {},
+  "figma": {}
+}

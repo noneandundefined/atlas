@@ -1,0 +1,15 @@
+# Applied after personal.yaml. Never use a default/demo recipient here.
+x-channel: &channel
+  CHANNEL_ID: ${ATLAS_PUBLISH_CHANNEL:?choose the destination explicitly}
+  PUBLISH_MODE: approval
+  EXTERNAL_WRITES: "true"
+
+services:
+  gateway:
+    environment: *channel
+  scheduler:
+    environment: *channel
+  worker:
+    environment: *channel
+  fast:
+    environment: *channel

@@ -1,0 +1,16 @@
+{
+  "id": "echo",
+  "version": "1.0.0",
+  "kind": "native",
+  "enabled": true,
+  "roles": ["owner"],
+  "permissions": ["text.read"],
+  "requires": [],
+  "commands": [{"name": "echo", "tool": "echo.repeat"}],
+  "tools": [{
+    "name": "echo.repeat",
+    "version": 1,
+    "input_schema": "text.json",
+    "output_schema": "text.json"
+  }]
+}

@@ -1,0 +1,9 @@
+# Explicit opt-in for public quotes. Only the normal worker needs egress.
+services:
+  worker:
+    networks: [default, market_out]
+    environment:
+      ATLAS_MARKET_TRANSPORT: direct
+
+networks:
+  market_out: {}

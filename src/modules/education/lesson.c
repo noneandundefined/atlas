@@ -1,0 +1,216 @@
+#include "lesson.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+struct example
+{
+    int64_t buy;
+    int64_t sell;
+    int64_t basis_points;
+};
+
+struct figures
+{
+    char buy[32];
+    char sell[32];
+    char rate[32];
+    char gross[32];
+    char first[32];
+    char second[32];
+    char fees[32];
+    char net[32];
+};
+
+// Monetary fields use kopecks, percentage fields use basis points.
+static bool decimal(const char** cursor, char separator, int64_t maximum, int64_t* value)
+{
+    const char* p = *cursor;
+    while (*p == ' ')
+    {
+        p++;
+    }
+    if (*p < '0' || *p > '9')
+    {
+        return false;
+    }
+
+    int64_t amount = 0;
+    while (*p >= '0' && *p <= '9')
+    {
+        amount = amount * 10 + (*p++ - '0');
+        if (amount > maximum / 100)
+        {
+            return false;
+        }
+    }
+
+    amount *= 100;
+    if (*p == '.' || *p == ',')
+    {
+        p++;
+        if (*p < '0' || *p > '9')
+        {
+            return false;
+        }
+        amount += 10 * (*p++ - '0');
+        if (*p >= '0' && *p <= '9')
+        {
+            amount += *p++ - '0';
+        }
+    }
+    while (*p == ' ')
+    {
+        p++;
+    }
+    if (*p != separator || amount > maximum)
+    {
+        return false;
+    }
+    *cursor = p + (separator != 0);
+    *value = amount;
+    return true;
+}
+
+static bool parameters(const char* text, struct example* example)
+{
+    if (!strcmp(text, "Проверка") || !strcmp(text, "комиссии") || !strcmp(text, "Комиссии"))
+    {
+        *example = (struct example){1000000, 1020000, 10};
+        return true;
+    }
+    const char name[] = "комиссии |";
+    if (strncmp(text, name, sizeof(name) - 1))
+    {
+        return false;
+    }
+
+    const char* next = text + sizeof(name) - 1;
+    // The bound keeps each product with the rate inside int64_t.
+    const int64_t max_kopecks = INT64_C(1000000000000);
+    return decimal(&next, '|', max_kopecks, &example->buy) && example->buy > 0 &&
+           decimal(&next, '|', max_kopecks, &example->sell) &&
+           decimal(&next, 0, 10000, &example->basis_points);
+}
+
+static bool formatted(char dest[32], int64_t amount)
+{
+    int64_t absolute = amount < 0 ? -amount : amount;
+    int n = snprintf(dest, 32, "%s%" PRId64 ",%02" PRId64, amount < 0 ? "−" : "", absolute / 100, absolute % 100);
+    return n > 0 && n < 32;
+}
+
+static bool calculate(struct example e, struct figures* f)
+{
+    // Round each positive charge separately, half a kopeck rounds up.
+    int64_t first = (e.buy * e.basis_points + 5000) / 10000;
+    int64_t second = (e.sell * e.basis_points + 5000) / 10000;
+    int64_t gross = e.sell - e.buy;
+    return formatted(f->buy, e.buy) && formatted(f->sell, e.sell) &&
+           formatted(f->rate, e.basis_points) && formatted(f->gross, gross) &&
+           formatted(f->first, first) && formatted(f->second, second) &&
+           formatted(f->fees, first + second) && formatted(f->net, gross - first - second);
+}
+
+static bool section(json_t* sections, const char* heading, json_t* content)
+{
+    if (!content)
+    {
+        return false;
+    }
+    json_t* item = json_pack("{s:s,s:o}", "title", heading, "body", content);
+    return item && !json_array_append_new(sections, item);
+}
+
+static bool lesson(json_t* pages, const struct figures* f)
+{
+    return section(pages, "Комиссии за две операции", json_sprintf("Цель — посчитать итог до копейки. Покупка за %s ₽, продажа за %s ₽. "
+                                                                   "Ставка %s%% на каждую операцию. Налоги и другие расходы исключены.",
+                                                                   f->buy, f->sell, f->rate)) &&
+           section(pages, "Разница цен", json_sprintf("%s ₽ − %s ₽ = %s ₽ до комиссий.", f->sell, f->buy, f->gross)) &&
+           section(pages, "Две разные базы", json_sprintf("Покупка · %s ₽ × %s%% = %s ₽.\nПродажа · %s ₽ × %s%% = %s ₽. Каждую "
+                                                          "сумму округляем до копейки.",
+                                                          f->buy, f->rate, f->first, f->sell, f->rate, f->second)) &&
+           section(pages, "Проверь себя", json_string("Вычти оба платежа из разницы цен. Частая ошибка — начислить процент только на эту разницу.")) &&
+           section(pages, "Ответ", json_sprintf("%s ₽ − %s ₽ − %s ₽ = %s ₽. Суммарная комиссия %s ₽.", f->gross, f->first, f->second, f->net, f->fees));
+}
+
+static bool quiz(json_t* pages, const struct figures* f)
+{
+    return section(pages, "Задача", json_sprintf("Купили за %s ₽, продали за %s ₽. Комиссия %s%% при каждой операции. "
+                                                 "Других расходов нет.",
+                                                 f->buy, f->sell, f->rate)) &&
+           section(pages, "Три вопроса", json_string("1. Какова разница цен?\n2. Сколько списали за каждую операцию?\n3. Что осталось после комиссий?")) &&
+           section(pages, "Ответы", json_sprintf("1. %s ₽ — продажа за вычетом покупки.\n2. %s ₽ и %s ₽ — применяем "
+                                                 "ставку к каждой сумме отдельно.\n3. %s ₽ — вычитаем оба платежа общей "
+                                                 "суммой %s ₽.",
+                                                 f->gross, f->first, f->second, f->net, f->fees));
+}
+
+static bool course(json_t* pages, const struct figures* f)
+{
+    return section(pages, "Занятие 1 · Денежный результат", json_sprintf("Покупка уменьшает остаток на %s ₽, продажа увеличивает его на %s ₽. "
+                                                                         "Найди изменение. Проверь знак — продажа минус покупка даёт %s ₽.",
+                                                                         f->buy, f->sell, f->gross)) &&
+           section(pages, "Занятие 2 · Процент от суммы", json_sprintf("Переведи %s%% в долю делением на 100. Умножь каждую сумму операции на "
+                                                                       "эту долю. После округления получаются %s ₽ и %s ₽.",
+                                                                       f->rate, f->first, f->second)) &&
+           section(pages, "Занятие 3 · Сверка", json_sprintf("Найди итог без налогов и прочих расходов. Проверь обратным счётом — "
+                                                             "прибавь комиссии %s ₽ к результату %s ₽. Должно получиться %s ₽.",
+                                                             f->fees, f->net, f->gross));
+}
+
+json_t* lesson_sections(const char* tool, const char* topic)
+{
+    struct example example;
+    struct figures f;
+    json_t* pages = json_array();
+    if (!pages)
+    {
+        return NULL;
+    }
+
+    bool ok = false;
+    if (!strncmp(topic, "source ", 7) && topic[7])
+    {
+        ok = section(pages, "Чтение источника", json_string(topic + 7)) &&
+             section(pages, "Разбор", json_string("Найди основной тезис и укажи его источник.")) &&
+             section(pages, "Проверка", json_string("Отдели цитату от своей интерпретации."));
+    }
+    else if (!parameters(topic, &example))
+    {
+        ok = section(pages, "Доступная тема — комиссии", json_string("Укажи покупку, продажу и процент за каждую операцию. "
+                                                                     "Пример — комиссии | 10000 | 10200 | 0,1. До двух знаков после запятой."));
+    }
+    else if (calculate(example, &f))
+    {
+        if (!strcmp(tool, "education.generate_lesson"))
+        {
+            ok = lesson(pages, &f);
+        }
+        else if (!strcmp(tool, "education.generate_quiz"))
+        {
+            ok = quiz(pages, &f);
+        }
+        else if (!strcmp(tool, "education.generate_course"))
+        {
+            ok = course(pages, &f);
+        }
+
+        // Export the exact rounded fields once for all interactive views.
+        if (ok)
+        {
+            json_t* values = json_pack("{s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s}",
+                                       "buy", f.buy, "sell", f.sell, "rate", f.rate, "gross", f.gross,
+                                       "first", f.first, "second", f.second, "fees", f.fees, "net", f.net);
+            ok = values && !json_object_set_new(json_array_get(pages, 0), "figures", values);
+        }
+    }
+    if (!ok)
+    {
+        json_decref(pages);
+        return NULL;
+    }
+    return pages;
+}

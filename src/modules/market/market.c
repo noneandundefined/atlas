@@ -1,0 +1,349 @@
+#include "market.h"
+#include "candles.h"
+#include "strategy.h"
+#include "integrations/spot.h"
+#include "providers/local.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+struct market_request
+{
+    PGconn* db;
+    const struct atlas_config* config;
+    const struct atlas_job* job;
+    const volatile sig_atomic_t* stopping;
+    time_t expiry;
+    time_t checked;
+    bool demo;
+    json_int_t frame;
+};
+
+static bool running(void* opaque)
+{
+    struct market_request* ctx = opaque;
+    struct timespec now;
+    if (*ctx->stopping || clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec >= ctx->expiry)
+    {
+        return false;
+    }
+
+    if (ctx->checked != now.tv_sec)
+    {
+        if (!db_renew(ctx->db, ctx->config, ctx->job))
+        {
+            return false;
+        }
+
+        ctx->checked = now.tv_sec;
+    }
+
+    return true;
+}
+
+static bool options(const struct atlas_job* job, char symbol[21], const char** interval)
+{
+    const char* text = json_text(job->event, "text");
+    const char* pair = "BTCUSDT";
+    *interval = "1h";
+
+    if (!strcmp(job->action, "market_view"))
+    {
+        pair = json_text(job->selection, "symbol");
+        *interval = json_text(job->selection, "interval");
+    }
+    else if (!strncmp(text, "/market ", 8))
+    {
+        pair = text + 8;
+        const char* space = strchr(pair, ' ');
+        if (space)
+        {
+            *interval = space + 1;
+        }
+    }
+
+    size_t n = strcspn(pair, " ");
+    if (n < 5 || n > 20 || strspn(pair, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != n)
+    {
+        return false;
+    }
+
+    memcpy(symbol, pair, n);
+    symbol[n] = 0;
+
+    return !strcmp(*interval, "15m") || !strcmp(*interval, "1h") || !strcmp(*interval, "4h");
+}
+
+static json_t* choices(const char* pair, const char* interval)
+{
+    const char* labels[] = {"🔄 Обновить график", "15 минут", "1 час", "4 часа"};
+    const char* frames[] = {interval, "15m", "1h", "4h"};
+    json_t* keys = json_array();
+
+    for (size_t i = 0; i < 4; i++)
+    {
+        if (i && !strcmp(frames[i], interval))
+        {
+            continue;
+        }
+
+        json_t* item = json_pack("{s:s,s:s,s:{s:s,s:s}}", "text", labels[i], "action", "market_view",
+                                 "selection", "symbol", pair, "interval", frames[i]);
+        if (!item || json_array_append_new(keys, item))
+        {
+            json_decref(keys);
+            return NULL;
+        }
+    }
+
+    return keys;
+}
+
+static json_t* read_snapshot(struct market_request* ctx, const char* pair, const char* interval)
+{
+    struct timespec now;
+    json_t* raw = spot_read(ctx->demo, pair, interval, ctx->frame, running, ctx);
+    if (!running(ctx) || clock_gettime(CLOCK_REALTIME, &now))
+    {
+        json_decref(raw);
+        return NULL;
+    }
+
+    int64_t local_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    json_t* data = market_normalize(raw, pair, interval, ctx->demo, local_ms, 40);
+    enum db_sample sample = data ? DB_SAMPLE_OK : DB_SAMPLE_FAILED;
+    if (data && !strcmp(json_text(data, "reason"), "stale"))
+    {
+        sample = DB_SAMPLE_STALE;
+    }
+
+    db_connection_sample(ctx->db, ctx->config, "market", sample);
+    json_decref(raw);
+    return data;
+}
+
+struct explanation
+{
+    struct market_request* ctx;
+    char text[1024];
+    size_t size;
+};
+
+static bool explain_running(void* opaque)
+{
+    struct explanation* explanation = opaque;
+    return running(explanation->ctx);
+}
+
+static bool explain_chunk(void* opaque, const char* text)
+{
+    struct explanation* explanation = opaque;
+    size_t size = strlen(text);
+    if (size >= sizeof(explanation->text) - explanation->size)
+    {
+        return false;
+    }
+
+    memcpy(explanation->text + explanation->size, text, size + 1);
+    explanation->size += size;
+    return true;
+}
+
+// The model can select a factual interpretation, never change the levels or
+// emit instructions. Only public, precomputed facts leave this process.
+static json_t* explain(struct market_request* ctx, json_t* d)
+{
+    json_t* a = json_object_get(d, "indicators");
+    int trend = (int)json_integer_value(json_object_get(a, "trend"));
+    const char* facts = trend > 0 ? "Быстрая EMA выше медленной. Рост может замедлиться, если цена вернётся под среднюю." : "Быстрая EMA ниже медленной. При отскоке снижение может прерваться.";
+    const char* costs = "Комиссия и проскальзывание уменьшают результат. При скачке цены выход может оказаться хуже стопа.";
+    const char* lag = "Сигнал опирается на закрытие свечи. К моменту входа цена уже может уйти от уровня.";
+    int started = db_model_begin(ctx->db, ctx->config, ctx->job);
+    if (started <= 0)
+    {
+        return started ? NULL : json_pack("{s:s}", "text", "Повторный вызов модели остановлен.");
+    }
+
+    json_t* prompt = json_sprintf("Atlas signal v1. RSI в сотых долях — %lld. Направление — %d. "
+                                  "Выбери одно пояснение основного риска. Верни только его код trend, costs или lag. "
+                                  "trend — %s costs — %s lag — %s",
+                                  (long long)json_integer_value(json_object_get(a, "rsi_bps")), trend, facts, costs, lag);
+    if (!prompt)
+    {
+        return NULL;
+    }
+
+    struct explanation response = {.ctx = ctx};
+    struct http_request request = {.progress = explain_running, .chunk = explain_chunk, .context = &response};
+    struct provider_turn turn = {0};
+    const char* error = provider_turn(ctx->job->profile, json_string_value(prompt), &request, &turn);
+    json_decref(prompt);
+    json_decref(turn.call);
+
+    if (running(ctx))
+    {
+        db_connection_sample(ctx->db, ctx->config, "model", error ? DB_SAMPLE_FAILED : DB_SAMPLE_OK);
+    }
+
+    const char* choice = error ? "" : response.text;
+    const char* risk = NULL;
+    if (!strcmp(choice, "trend"))
+    {
+        risk = facts;
+    }
+    else if (!strcmp(choice, "costs") || !strcmp(choice, "lag"))
+    {
+        risk = !strcmp(choice, "costs") ? costs : lag;
+    }
+
+    return json_pack("{s:s,s:b,s:o}", "risk", risk ? risk : lag, "selected", risk != NULL,
+                     "usage", provider_usage(&turn));
+}
+
+static json_t* analyze(struct market_request* ctx, market_renderer render, json_t* plan)
+{
+    const char* op = json_text(plan, "op");
+    if (json_object_get(plan, "text"))
+    {
+        return json_incref(plan);
+    }
+    if (!strcmp(op, "local") || !strcmp(op, "wallet") || !strcmp(op, "results") || !strcmp(op, "inactive"))
+    {
+        return json_pack("{s:O}", "signal_request", plan);
+    }
+
+    json_t* data = json_incref(json_object_get(plan, "snapshot"));
+    bool stored = data != NULL;
+    if (!data)
+    {
+        ctx->frame = json_integer_value(json_object_get(plan, "frame"));
+        data = read_snapshot(ctx, json_text(plan, "symbol"), json_text(plan, "interval"));
+    }
+    if (!data)
+    {
+        return json_pack("{s:s,s:O}", "text", "Снимок недоступен. Проверь инструмент и источник.", "signal_request", plan);
+    }
+
+    json_t* decision = json_incref(json_object_get(plan, "decision"));
+    if (!decision)
+    {
+        decision = market_decide(data, &market_default_rules, json_array_size(json_object_get(data, "candles")), false);
+    }
+
+    json_t* input = json_pack("{s:O,s:O,s:s}", "market", data, "decision", decision, "op", op);
+    json_t* reply = NULL;
+    json_t* explanation = NULL;
+    json_t* replay = NULL;
+    if (!input)
+    {
+        goto cleanup;
+    }
+
+    if (!strcmp(op, "explain"))
+    {
+        explanation = explain(ctx, decision);
+        if (!explanation || json_object_set(input, "explanation", explanation))
+        {
+            goto cleanup;
+        }
+    }
+    if (!strcmp(op, "backtest"))
+    {
+        struct market_rules rules = market_default_rules;
+        rules.delay_bars = (int)json_integer_value(json_object_get(plan, "delay"));
+        rules.cash_benchmark = !strcmp(json_text(plan, "benchmark"), "cash");
+        replay = market_replay(data, &rules);
+        if (replay && json_object_set(input, "replay", replay))
+        {
+            goto cleanup;
+        }
+    }
+
+    if (!strcmp(op, "stream") || !strcmp(op, "stream_start") ||
+        !strcmp(op, "watch") || !strcmp(op, "size") || !strcmp(op, "follow"))
+    {
+        reply = json_object();
+    }
+    else
+    {
+        reply = render(ctx->db, ctx->config, ctx->job, ctx->stopping, input);
+    }
+    if (!reply || json_object_set(reply, "signal_request", plan) ||
+        json_object_set(reply, "decision", decision) ||
+        (!stored && json_object_set(reply, "market_snapshot", data)) ||
+        (replay && json_object_set(reply, "replay", replay)) ||
+        (explanation && json_object_set(reply, "usage", json_object_get(explanation, "usage"))))
+    {
+        json_decref(reply);
+        reply = NULL;
+    }
+
+cleanup:
+    json_decref(replay);
+    json_decref(explanation);
+    json_decref(input);
+    json_decref(decision);
+    json_decref(data);
+    return reply;
+}
+
+json_t* market_reply(PGconn* db, const struct atlas_config* config, const struct atlas_job* job,
+                     const volatile sig_atomic_t* stopping, market_renderer render)
+{
+    const char* enabled = getenv("ENABLE_MARKET_DEMO");
+    const char* mode = getenv("ATLAS_MARKET_TRANSPORT");
+    bool demo = !mode || !strcmp(mode, "fixture");
+    const char* text = json_text(job->event, "text");
+    bool disabled = (enabled && strcmp(enabled, "true")) || (!demo && strcmp(mode, "direct"));
+    if (disabled && (!strcmp(json_text(job->event, "kind"), "scan") || !strcmp(json_text(job->event, "kind"), "paper")))
+    {
+        return json_pack("{s:{s:s}}", "signal_request", "op", "local");
+    }
+    if (disabled && strcmp(text, "/watch") && strncmp(text, "/unwatch ", 9) && strncmp(text, "/paper stop ", 12))
+    {
+        return json_pack("{s:s}", "text", "Раздел рынка отключён.");
+    }
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now))
+    {
+        return NULL;
+    }
+
+    struct market_request ctx = {db, config, job, stopping, now.tv_sec + 30, -1, demo, 0};
+    if (strcmp(job->action, "market_view") && strcmp(text, "/market") && strncmp(text, "/market ", 8))
+    {
+        json_t* plan = db_signal(db, config, job);
+        json_t* reply = plan ? analyze(&ctx, render, plan) : NULL;
+        json_decref(plan);
+        return reply;
+    }
+
+    char pair[21];
+    const char* interval;
+    if (!options(job, pair, &interval))
+    {
+        return json_pack("{s:s}", "text", "Пример — /market BTCUSDT 1h. Интервалы — 15m, 1h, 4h.");
+    }
+
+    json_t* data = read_snapshot(&ctx, pair, interval);
+    if (!data)
+    {
+        return json_pack("{s:s}", "text", "Снимок недоступен. Проверь инструмент и источник. Данные не использованы.");
+    }
+
+    json_t* request = json_pack("{s:O}", "market", data);
+    json_t* reply = request ? render(db, config, job, stopping, request) : NULL;
+    json_decref(request);
+
+    if (reply && (json_object_set(reply, "market_snapshot", data) ||
+                  json_object_set_new(reply, "buttons", choices(pair, interval))))
+    {
+        json_decref(reply);
+        reply = NULL;
+    }
+
+    json_decref(data);
+    return reply;
+}

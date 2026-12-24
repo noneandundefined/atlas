@@ -1,0 +1,18 @@
+.deps/
+build/
+build-asan/
+build-tsan/
+.env
+.env.*
+!.env.example
+!deploy/local.env.example
+*.log
+*.pem
+*.key
+__pycache__/
+local-secrets/
+# Private Telegram screenshots, local design reference only
+docs/references/telegram/*.png
+artifacts/preview/
+output/pdf/atlas-commissions.pdf
+output/video/*.mp4
