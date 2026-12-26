@@ -1,5 +1,5 @@
 """Isolated OAuth public client and Streamable HTTP fixture, synthetic balances only."""
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timezone
 from uuid import uuid4
 import base64
@@ -26,10 +26,12 @@ orders = {}
 protection = {}
 closed = []
 stats = dict(registrations=0, refreshes=0, revocations=0, executions=0)
-contracts = {1: "BTC-USDC", 2: "ETH-USDC", 3: "UP-USDC", 4: "AVAX-USDC"}
+contracts = {0: "AVAX-USDC", 1: "BTC-USDC", 2: "ETH-USDC", 3: "UP-USDC", 4: "AVAX-USDC"}
 
 
 def available_contracts():
+    if options.get("native_wallet"):
+        return [0, 2]
     ids = [4, 2, 1] if options.get("wallet") else [1, 2]
     if options.get("extra_contract"):
         ids.append(3)
@@ -39,11 +41,19 @@ def available_contracts():
 
 
 def latest_price(contract):
-    defaults = {1: "100000", 2: "3000", 3: "3000", 4: "25.00"}
+    defaults = {0: "25.00", 1: "100000", 2: "3000", 3: "3000", 4: "25.00"}
     return str(options.get("price", defaults.get(contract, "100.00")))
 
 
 def contract_spec(i):
+    if options.get("native_wallet"):
+        spec = dict(contract_id=i, contract_name=contracts[i], base_asset=contracts[i].split("-")[0],
+                    min_size_base="0.001" if i == 0 else "0.00001", min_size_quote="1",
+                    max_size_quote="10000", max_leverage=10, step_size="0.000001", size_decimals=6,
+                    tick_size="0.01" if i == 0 else "0.1", tpsl_buffer_pct="0.001")
+        if not options.get("missing_fee"):
+            spec["taker_fee_pct"] = options.get("fee", "0.0005")
+        return spec
     wallet = options.get("wallet")
     spec = dict(contract_id=i, contract_name=contracts.get(i, f"FIX{i}-USDC"),
                 max_leverage=options.get("max_leverage", 10),
@@ -69,30 +79,43 @@ def contract_spec(i):
 
 def candles(args, now):
     frame = args["interval"]
+    native = options.get("native_wallet")
     width = {"15m": 900000, "1h": 3600000, "4h": 14400000}.get(frame)
+    if native and frame == "1m":
+        width = 60000
     contract = args["contractId"]
-    if not width or contract not in available_contracts() or not 1 <= args["limit"] <= 120:
+    limit = args.get("limit", 50)
+    if not width or contract not in available_contracts() or not 1 <= limit <= (200 if native else 120):
         return None
     latest = now - now % width - width
     if options.get("stale"):
         latest -= width
     close = Decimal(latest_price(contract))
-    step = Decimal("0.01" if contract == 4 else "0.1")
-    delta = step * (-2 if contract == 4 else 3)
+    if frame == "1m" and options.get("wrong_close"):
+        close *= 2
+    step = Decimal("0.01" if contract in (0, 4) else "0.1")
+    delta = step * (-2 if contract in (0, 4) else 3)
     if options.get("flat") or contract == 1:
         delta = Decimal(0)
     history = []
-    for i in range(args["limit"]-2, -2, -1):
-        if (i == 5 and options.get("gap")) or (i == -1 and options.get("stale")):
+    for i in range(limit-2, -2, -1):
+        if (i == 5 and options.get("gap")) or (i == -1 and options.get("stale") and not native):
             continue
         end = close - i*delta
         opening = end - delta
-        if i == -1:
+        if i == -1 and native:
+            end = close
+        elif i == -1:
             end *= 3  # Unfinished mark must never change a signal.
         history.append(dict(open_time_ms=latest-i*width, open=str(opening), close=str(end),
                             high=str(max(end, opening)+step), low=str(min(opening, end)-step)))
     if options.get("reverse_candles"):
         history.reverse()
+    if native:
+        market = (2000 if frame == "1m" and options.get("wrong_market") else 1000) + contract
+        return dict(market_id=market, interval=frame, candles=[
+            dict(t=row["open_time_ms"] // 1000, o=row["open"], h=row["high"], l=row["low"], c=row["close"])
+            for row in history])
     return dict(candles=history, interval=frame, contract_id=contract)
 
 
@@ -101,6 +124,57 @@ def tool(name, fields=None):
     optional = {"cursor", "statuses"}
     return {"name": name, "inputSchema": {"type": "object", "required": [k for k in properties if k not in optional],
                                            "properties": {k: {"type": v} for k, v in properties.items()}}}
+
+
+def native_tools(scope):
+    def schema(name, required=(), **properties):
+        return dict(name=name, inputSchema=dict(type="object", required=list(required), properties={
+            key: dict(type=value) if isinstance(value, str) else value for key, value in properties.items()}))
+
+    tools = [
+        schema("get_server_time"),
+        schema("perps_list_contracts", symbols=dict(type="array", items=dict(type="string")), contractId="integer"),
+        schema("perps_latest_rate", ["contractId"], contractId="integer"),
+        schema("perps_market_overview"),
+        schema("perps_candles", ["contractId", "interval"], contractId="integer",
+               interval=dict(type="string", enum=["1m", "15m", "1h", "4h"]), limit="integer"),
+        schema("perps_list_positions", statuses="array", contractId="integer"),
+        schema("perps_list_orders", contractId="integer", cursor="string", statuses="array", limit="integer"),
+        schema("perps_trade_results", days="integer", tradesLimit="integer"),
+    ]
+    if scope == TRADE:
+        leg = dict(type="object", required=["priceQuote"], properties=dict(priceQuote=dict(type="string")))
+        protection = dict(type="object", required=[], properties=dict(stopLoss=leg, takeProfit=leg))
+        tools.append(schema("perps_prepare_order_place", ["contractId", "side", "type", "leverage", "amount", "price"],
+                            contractId="integer", side=dict(type="string", enum=["long", "short"]),
+                            type=dict(type="string", enum=["market"]), leverage="integer", amount="string",
+                            price="string", autoClose=protection))
+        tools.append(schema("perps_execute_operation", ["confirmationToken", "summary"],
+                            confirmationToken="string", summary="string"))
+    return tools
+
+
+def native_summary(args):
+    if set(args) != {"contractId", "side", "type", "leverage", "amount", "price", "autoClose"}:
+        return None
+    contract = args["contractId"]
+    legs = args["autoClose"]
+    if (type(contract) is not int or contract not in available_contracts() or args["type"] != "market"
+            or args["side"] not in ("long", "short") or type(args["leverage"]) is not int
+            or not 1 <= args["leverage"] <= 10 or not isinstance(args["amount"], str)
+            or not 1 <= Decimal(args["amount"]) <= 10000 or not isinstance(args["price"], str)
+            or Decimal(args["price"]) != Decimal(latest_price(contract))
+            or not isinstance(legs, dict) or set(legs) != {"stopLoss", "takeProfit"}
+            or any(not isinstance(leg, dict) or set(leg) != {"priceQuote"}
+                   or not isinstance(leg["priceQuote"], str) for leg in legs.values())):
+        return None
+    target = Decimal(legs["takeProfit"]["priceQuote"])
+    stop = Decimal(legs["stopLoss"]["priceQuote"])
+    price = Decimal(args["price"])
+    if not (stop < price < target if args["side"] == "long" else target < price < stop):
+        return None
+    return (f"Walt {args['side']} {contracts[contract]} {args['amount']} USDT {args['leverage']}x "
+            f"at {price} USDC, TP {target}, SL {stop}")
 
 
 def token(server, data):
@@ -134,10 +208,16 @@ def preview(args, now):
     capability = "fixture_confirm_"+secrets.token_urlsafe(24)
     order_id = str(uuid4())
     expires = now+(-1000 if options.get("expired") else 90000)
-    previews[capability] = (args, order_id, expires)
     summary = dict(args, price="0") if options.get("mismatch") else args
+    if options.get("native_wallet"):
+        summary = native_summary(args)
+        if not summary:
+            return None
+    previews[capability] = (args, order_id, expires, summary if options.get("native_wallet") else args)
     result = dict(summary=summary, confirmationToken=capability, checksPassed=not options.get("bad_checks"),
                   warnings=["high_leverage"] if options.get("warning") else ["demo"], expiresAt=expires)
+    if options.get("unsafe_summary"):
+        result["summary"] = summary+" "+capability
     if not options.get("no_operation"):
         result["operationId"] = order_id
     if options.get("iso_expiry"):
@@ -153,9 +233,9 @@ def preview(args, now):
 
 def execute(args, now):
     prepared = previews.pop(args.get("confirmationToken"), None)
-    if not prepared or prepared[0] != args.get("summary") or prepared[2] <= now:
+    if not prepared or prepared[3] != args.get("summary") or prepared[2] <= now:
         return None
-    original, order_id, _ = prepared
+    original, order_id, _, _ = prepared
     if "positionId" in original:
         position = original["positionId"]
         if not any(p and p["id"] == position and Decimal(p["value_base"]) == Decimal(original["volume"])
@@ -179,7 +259,8 @@ def auto_close(position, units):
     for name, argument in (("take_profit", "takeProfit"), ("stop_loss", "stopLoss")):
         if options.get("missing_leg") == name:
             continue
-        level = dict(trigger_price=plan[argument], base_amount=units, expires_at_ms=expires, status="active")
+        price = plan["autoClose"][argument]["priceQuote"] if "autoClose" in plan else plan[argument]
+        level = dict(trigger_price=price, base_amount=units, expires_at_ms=expires, status="active")
         if options.get("cancelled_leg") == name:
             level["status"] = "canceled"
         if options.get("expired_leg") == name:
@@ -201,16 +282,30 @@ def records():
         order = dict(status=status, order_id=order_id, contract_id=contract)
         position = None
         if status in ("filled", "partially_filled"):
-            amount = Decimal(summary["margin"])*summary["leverage"]
+            fee = Decimal("0.0005")
+            if "autoClose" in summary:
+                # Walt takes the opening fee out of the committed margin.
+                amount = Decimal(summary["amount"]) / (Decimal(1) / summary["leverage"] + fee)
+            else:
+                amount = Decimal(summary["margin"])*summary["leverage"]
             if status == "partially_filled":
                 amount /= 2
-            units = format((amount/Decimal(summary["price"])).quantize(Decimal("0.00000001")), "f")
+            if "autoClose" in summary:
+                quantity = (amount/Decimal(summary["price"])).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+                units = format(quantity, "f")
+                amount = quantity*Decimal(summary["price"])
+                charged = format((amount*fee).quantize(Decimal("0.00000001")), "f")
+            else:
+                units = format((amount/Decimal(summary["price"])).quantize(Decimal("0.00000001")), "f")
+                charged = str(amount*fee)
             order.update(position_id="p-"+order_id, filled_base_amount=units, filled_price=summary["price"],
-                         total_fee_charged=str(amount*Decimal("0.0005")), pnl_quote="0")
+                         total_fee_charged=charged, pnl_quote="0")
             position = dict(id=order["position_id"], contract_name=contracts[contract],
                             status="open", side=summary["side"], notional_quote=str(amount), value_base=units,
                             avg_entry_price=summary["price"], funding_paid_quote="-0.001",
                             auto_close=auto_close(order["position_id"], units))
+            if "autoClose" in summary:
+                order["position"] = dict(id=order.pop("position_id"))
         yield order, position
 
 
@@ -248,6 +343,10 @@ def order_page(args):
 
 def output(name, args, scope):
     now = int(time.time()*1000)
+    native = options.get("native_wallet")
+    if native and name == "get_server_time":
+        stamp = now-180000 if options.get("stale_clock") else now
+        return datetime.fromtimestamp(stamp/1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     if name == "perps_guide":
         if options.get("autonomous"):
             return dict(autonomousExecutionAllowed=True, requiresUserConfirmation=False)
@@ -260,16 +359,29 @@ def output(name, args, scope):
         issues = [] if scope == TRADE else [{"code": "mcp.forbidden_scope"}]
         if options.get("not_ready"):
             issues.append({"code": "agent.unavailable"})
+        if native:
+            return dict(ok=not issues, contractsCount=len(available_contracts()), openPositionsCount=len(orders), issues=issues)
         return dict(ready=not issues, issues=issues)
     if name == "balance_get":
+        if native:
+            return dict(accounts=[] if options.get("empty") else
+                        [dict(currency="USDT", available_balance=options.get("available", "1.32"))])
         accounts = [dict(type="main", currency="USDT", available="980001.25")]
         if not options.get("main_only"):
             amount = "1.32" if options.get("wallet") else "120.25"
             accounts.append(dict(type="agent", currency="USDT", available=str(options.get("available", amount))))
         return dict(accounts=[] if options.get("empty") else accounts)
     if name == "perps_list_contracts":
-        return dict(contracts=[contract_spec(i) for i in available_contracts()])
+        specs = [contract_spec(i) for i in available_contracts()]
+        if native and args:
+            requested = {s.upper() for s in args.get("symbols", [])}
+            specs = [s for s in specs if s["contract_id"] == args.get("contractId")
+                     or s["contract_name"] in requested or s["base_asset"] in requested]
+        return dict(contracts=specs)
     if name == "perps_market_overview":
+        if native:
+            return dict(rates_available=True, markets=[dict(contract_id=i, contract_name=contracts[i],
+                        rate=latest_price(i), max_leverage=10, funding_rate="0.00001") for i in available_contracts()])
         return dict(timestamp_ms=now, markets=[dict(contract_id=i, contract_name=contract_spec(i)["contract_name"],
                     price=latest_price(i), max_leverage=options.get("max_leverage", 10), funding_rate="0.00001")
                     for i in available_contracts()])
@@ -277,6 +389,8 @@ def output(name, args, scope):
         return candles(args, now)
     if name == "perps_latest_rate":
         price = latest_price(args["contractId"])
+        if native:
+            return dict(market_id=1000+args["contractId"], rate=price)
         if options.get("compact_market"):
             return dict(rate=price)
         mark = "99991" if args["contractId"] == 1 else "3002"
@@ -292,6 +406,13 @@ def output(name, args, scope):
                                   value_base="0.01", avg_entry_price="2990", funding_paid_quote="-0.02"))
         return dict(positions=positions)
     if name == "perps_trade_results":
+        if native:
+            if args != {"days": 1, "tradesLimit": 0}:
+                return None
+            if options.get("unknown_funding"):
+                return dict(totals=dict(result_after_fees="0", funding=None, result_after_fees_and_funding=None))
+            net = "-10" if options.get("daily_limit") else "0"
+            return dict(totals=dict(result_after_fees_and_funding=net, funding="0"), trades=[])
         if options.get("wallet"):
             return dict(net_pnl_quote="0", total_fee_quote="0", funding_paid_quote="0", daily_loss_quote="0")
         return dict(net_pnl_quote="-3.75", total_fee_quote="0.5", funding_paid_quote="-0.02", daily_loss_quote="3.75")
@@ -356,6 +477,8 @@ def rpc(server, data):
     if method == "tools/list":
         if not params:
             response = dict(tools=[tool(s) for s in ["perps_guide", "perps_readiness", "balance_get"]], nextCursor="b")
+        elif options.get("native_wallet"):
+            response = dict(tools=[t for t in native_tools(scope) if t["name"] != options.get("missing")])
         else:
             order_params = dict(contractId="integer", cursor="string")
             if not options.get("unfiltered_orders"):
@@ -393,7 +516,10 @@ def rpc(server, data):
                 return
             if options.get("lost_reply"):
                 return server.reply({}, 503)
-        response = dict(structuredContent=result, isError=result is None)
+        if name == "get_server_time" and isinstance(result, str):
+            response = dict(content=[dict(type="text", text=result)], isError=False)
+        else:
+            response = dict(structuredContent=result, isError=result is None)
     else:
         return server.reply({}, 400)
     return server.reply(dict(jsonrpc="2.0", id=data.get("id"), result=response))

@@ -240,80 +240,41 @@ static json_t* execute(struct executor* e, bool automatic)
     return result;
 }
 
-// Walt previews expire independently of OAuth. Normalize the provider's
-// absolute UTC timestamp without granting extra time on clock changes.
-static json_int_t preview_deadline(json_t* value)
+static bool positive_check(json_t* item)
 {
-    if (json_is_integer(value))
-    {
-        json_int_t stamp = json_integer_value(value);
-        if (stamp >= 1000000000 && stamp <= 9999999999LL)
-        {
-            return stamp * 1000;
-        }
-        return stamp >= 1000000000000LL && stamp <= 9999999999999LL ? stamp : 0;
-    }
-
-    const char* text = json_string_value(value);
-    struct tm utc = {0};
-    if (!text || strlen(text) < 20 || strlen(text) > 35 ||
-        sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2d", &utc.tm_year, &utc.tm_mon, &utc.tm_mday,
-               &utc.tm_hour, &utc.tm_min, &utc.tm_sec) != 6)
-    {
-        return 0;
-    }
-    utc.tm_year -= 1900;
-    utc.tm_mon--;
-    time_t stamp = timegm(&utc);
-    char normalized[20];
-    if (stamp < 0 || strftime(normalized, sizeof(normalized), "%Y-%m-%dT%H:%M:%S", &utc) != 19 ||
-        strncmp(text, normalized, 19))
-    {
-        return 0;
-    }
-
-    const char* suffix = text + 19;
-    int millis = 0;
-    if (*suffix == '.')
-    {
-        suffix++;
-        size_t digits = strspn(suffix, "0123456789");
-        if (!digits || digits > 9)
-        {
-            return 0;
-        }
-        for (size_t i = 0; i < 3; i++)
-        {
-            millis = millis * 10 + (i < digits ? suffix[i] - '0' : 0);
-        }
-        suffix += digits;
-    }
-    if (strcmp(suffix, "Z") && strcmp(suffix, "+00:00"))
-    {
-        return 0;
-    }
-    return (json_int_t)stamp * 1000 + millis;
+    json_t* passed = json_object_get(item, "passed");
+    json_t* ok = json_object_get(item, "ok");
+    return (passed || ok) && (!passed || json_is_true(passed)) && (!ok || json_is_true(ok));
 }
 
 static bool risk_passed(json_t* result)
 {
     json_t* passed = json_object_get(result, "checksPassed");
     json_t* checks = json_object_get(result, "riskChecks");
-    if ((passed && !json_is_true(passed)) || (checks && !json_is_array(checks)))
+    if ((passed && !json_is_true(passed)) || (checks && !json_is_array(checks) && !json_is_object(checks)))
     {
         return false;
     }
 
     json_t* item;
-    size_t i;
-    json_array_foreach(checks, i, item)
+    const char* name;
+    json_object_foreach(checks, name, item)
     {
-        if (!json_is_true(json_object_get(item, "passed")))
+        if (!*name || (!json_is_true(item) && !positive_check(item)))
         {
             return false;
         }
     }
-    return json_is_true(passed) || json_array_size(checks) > 0;
+
+    size_t i;
+    json_array_foreach(checks, i, item)
+    {
+        if (!positive_check(item))
+        {
+            return false;
+        }
+    }
+    return json_is_true(passed) || json_array_size(checks) > 0 || json_object_size(checks) > 0;
 }
 
 // Only local descriptions of understood warning codes may reach the owner.
@@ -388,12 +349,52 @@ static bool liquidation_check(json_t* check, json_t* result)
     return valid;
 }
 
+// Walt's text summary is for the private confirmation card only. Do not
+// truncate it or allow a link, credential or formatting escape on that card.
+static bool wallet_summary(struct walt_client* c, json_t* check, json_t* result)
+{
+    json_t* value = json_object_get(result, "summary");
+    const char* summary = json_string_value(value);
+    size_t length = json_string_length(value);
+    if (!summary || !length || length > 1024 || strlen(summary) != length ||
+        strspn(summary, " \n") == length || strchr(summary, '\x60') || strstr(summary, "://") ||
+        strstr(summary, "confirmationToken") || strstr(summary, "Bearer "))
+    {
+        return false;
+    }
+
+    const char* secrets[] = {string(result, "confirmationToken"), string(c->tokens, "access_token"),
+                             string(c->tokens, "refresh_token"), c->session};
+    for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
+    {
+        if (*secrets[i] && strstr(summary, secrets[i]))
+        {
+            return false;
+        }
+    }
+
+    const unsigned char* bytes = (const unsigned char*)summary;
+    for (size_t i = 0; i < length; i++)
+    {
+        if ((bytes[i] < 32 && bytes[i] != '\n') || bytes[i] == 127 ||
+            (i + 2 < length && bytes[i] == 0xe2 &&
+             ((bytes[i + 1] == 0x80 && bytes[i + 2] >= 0xaa && bytes[i + 2] <= 0xae) ||
+              (bytes[i + 1] == 0x81 && bytes[i + 2] >= 0xa6 && bytes[i + 2] <= 0xa9))))
+        {
+            return false;
+        }
+    }
+    return !json_object_set(check, "wallet_summary", value);
+}
+
 static bool remember(struct executor* e, json_t* check, json_t* result, bool inspecting)
 {
     struct walt_client* c = &e->client;
+    json_t* arguments = json_object_get(check, "arguments");
+    bool wallet_amount = json_is_true(json_object_get(check, "wallet_amount"));
     json_t* required = json_object_get(result, "requiresConfirmation");
     bool app = json_is_true(required);
-    json_int_t expiry = preview_deadline(json_object_get(result, "expiresAt"));
+    json_int_t expiry = walt_time_ms(json_object_get(result, "expiresAt"));
     if (!expiry || (required && !json_is_boolean(required)) || !warnings(check, result, c->fixture) ||
         !liquidation_check(check, result) ||
         json_object_set_new(check, "expiresAt", json_integer(expiry)))
@@ -414,13 +415,17 @@ static bool remember(struct executor* e, json_t* check, json_t* result, bool ins
     {
         if ((inspecting && strcmp(string(result, "status"), "confirmed")) ||
             !*string(result, "confirmationToken") || strlen(string(result, "confirmationToken")) > 8192 ||
-            !risk_passed(result) || !json_equal(json_object_get(result, "summary"), json_object_get(check, "arguments")))
+            !risk_passed(result))
+        {
+            return false;
+        }
+        if (wallet_amount ? !wallet_summary(c, check, result) : !json_equal(json_object_get(result, "summary"), arguments))
         {
             return false;
         }
     }
 
-    bool autonomous = c->autonomous && c->ready_to_trade && !app && !inspecting &&
+    bool autonomous = c->autonomous && c->ready_to_trade && !app && !inspecting && !wallet_amount &&
                       !json_object_get(result, "intentId") && !json_object_get(result, "requiresUserConfirmation") &&
                       !json_array_size(json_object_get(check, "warnings")) &&
                       !json_object_get(json_object_get(check, "arguments"), "positionId");
@@ -429,8 +434,13 @@ static bool remember(struct executor* e, json_t* check, json_t* result, bool ins
         return false;
     }
 
+    json_t* prepared = json_pack("{s:O,s:O,s:b}", "result", result, "arguments", arguments, "wallet_amount", wallet_amount);
+    if (!prepared)
+    {
+        return false;
+    }
     json_decref(c->prepared);
-    c->prepared = json_incref(result);
+    c->prepared = prepared;
     c->preview_job = e->job.id;
     c->preview_until = expiry;
     c->prepared_auto = autonomous;
@@ -439,7 +449,7 @@ static bool remember(struct executor* e, json_t* check, json_t* result, bool ins
 
 static const char* operation_id(json_t* prepared)
 {
-    const char* id = string(prepared, "operationId");
+    const char* id = string(json_object_get(prepared, "result"), "operationId");
     if (strlen(id) != 36)
     {
         return "";
@@ -489,7 +499,17 @@ static json_t* prepare(struct executor* e, json_t* snapshot)
     }
 
     bool inspecting = json_is_true(json_object_get(check, "inspect"));
-    json_t* result = inspecting ? walt_inspect(c) : walt_prepare(c, args);
+    // The verified minute is display evidence, not part of the order terms.
+    // A later minute at the same price must not invalidate an unchanged preview.
+    json_t* rate = json_object_get(snapshot, "rate");
+    if (!strcmp(string(rate, "candle_interval"), "1m") &&
+        json_object_set(check, "candle_ms", json_object_get(rate, "timestamp_ms")))
+    {
+        json_decref(check);
+        return NULL;
+    }
+    bool wallet_amount = json_is_true(json_object_get(check, "wallet_amount"));
+    json_t* result = inspecting ? walt_inspect(c, args, wallet_amount) : walt_prepare(c, args, wallet_amount);
     if (!result)
     {
         json_decref(check);
@@ -505,6 +525,25 @@ static json_t* prepare(struct executor* e, json_t* snapshot)
         return json_pack("{s:s}", "error", declined ? "declined" : "preview");
     }
     return check;
+}
+
+static const char* wallet_read_issue(json_t* snapshot)
+{
+    json_t* contract = json_object_get(snapshot, "contract");
+    json_t* rate = json_object_get(snapshot, "rate");
+    if (!json_object_get(contract, "taker_fee_rate"))
+    {
+        return "Wallet не вернул ставку комиссии по контракту. Заявка не отправлена.";
+    }
+    if (!json_object_get(rate, "timestamp_ms") && !json_object_get(rate, "timestamp"))
+    {
+        return "Не удалось сверить цену с текущей минутной свечой Wallet. Запроси свежий сигнал. Заявка не отправлена.";
+    }
+    if (!json_object_get(json_object_get(snapshot, "results"), "daily_loss_quote"))
+    {
+        return "Wallet не подтвердил результат за сутки с учётом комиссий и фандинга. Не могу проверить дневной лимит. Заявка не отправлена.";
+    }
+    return NULL;
 }
 
 static json_t* process(struct executor* e)
@@ -629,7 +668,8 @@ static json_t* process(struct executor* e)
                              "Wallet подключён, но готовность к торговле не подтверждена. "
                              "Проверь агентский счёт в Wallet. Заявка не отправлена.");
         }
-        json_t* data = prepare(e, snapshot);
+        const char* issue = json_is_true(json_object_get(plan, "wallet")) ? wallet_read_issue(snapshot) : NULL;
+        json_t* data = issue ? json_pack("{s:s,s:s}", "error", "market_data", "report", issue) : prepare(e, snapshot);
         json_decref(snapshot);
         return data ? data : failure(c);
     }

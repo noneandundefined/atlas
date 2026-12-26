@@ -37,7 +37,7 @@ bool db_ready(void)
         return false;
     }
 
-    PGresult* result = PQexec(db, "SELECT 1 FROM atlas_migrations HAVING max(version)=67 AND count(*)=67 AND min(version)=1");
+    PGresult* result = PQexec(db, "SELECT 1 FROM atlas_migrations HAVING max(version)=68 AND count(*)=68 AND min(version)=1");
     bool ready = one_row(result);
 
     PQclear(result);

@@ -4,7 +4,7 @@
 
 #include <string.h>
 
-static const char* text(json_t* data, const char* name)
+static const char* text(const json_t* data, const char* name)
 {
     const char* value = json_string_value(json_object_get(data, name));
     return value ? value : "";
@@ -169,7 +169,7 @@ static bool compatible(json_t* schema, json_t* args)
         const char* type = text(spec, "type");
         bool valid = (!strcmp(type, "object") && json_is_object(value)) ||
                      (!strcmp(type, "string") && json_is_string(value)) ||
-                     (!strcmp(type, "array") && !strcmp(name, "statuses") && json_is_array(value)) ||
+                     (!strcmp(type, "array") && (!strcmp(name, "statuses") || !strcmp(name, "symbols")) && json_is_array(value)) ||
                      ((!strcmp(type, "integer") || !strcmp(type, "number")) && json_is_integer(value));
         if (!valid)
         {
@@ -205,8 +205,9 @@ static json_t* call(struct walt_client* c, const char* name, json_t* args)
     {
         json_t* part = json_array_get(json_object_get(result, "content"), 0);
         const char* raw = text(part, "text");
-        data = json_loads(raw, JSON_REJECT_DUPLICATES, NULL);
-        if (!data && *raw && !strcmp(name, "perps_guide"))
+        bool server_time = !strcmp(name, "get_server_time");
+        data = json_loads(raw, JSON_REJECT_DUPLICATES | (server_time ? JSON_DECODE_ANY : 0), NULL);
+        if (!data && *raw && (server_time || !strcmp(name, "perps_guide")))
         {
             data = json_string(raw);
         }
@@ -237,8 +238,10 @@ static bool readiness(struct walt_client* c, json_t* item)
         return false;
     }
     json_t* issues = json_object_get(item, "issues");
-    json_t* ready = json_object_get(item, "ready");
-    if (!json_is_array(issues) || (ready && !json_is_boolean(ready)))
+    json_t* ready = first(item, "ready", "ok");
+    json_t* status = json_object_get(item, "ok");
+    if (!json_is_array(issues) || (ready && !json_is_boolean(ready)) ||
+        (status && !json_equal(ready, status)) || (ready && json_object_set(item, "ready", ready)))
     {
         c->incompatible = true;
         return false;
@@ -403,25 +406,63 @@ static json_t* position_rows(json_t* data, const char* const names[])
     return out;
 }
 
+// Some order responses embed the linked position. Preserve the order id
+// and the position id independently even when the latter is nested.
+static json_t* order_rows(json_t* data)
+{
+    const char* fills[] = {"order_id", "position_id", "contract_id", "status", "filled_price",
+                           "filled_base_amount", "total_fee_charged", "pnl_quote", NULL};
+    json_t* out = rows(data, fills);
+    if (!out)
+    {
+        return NULL;
+    }
+
+    size_t i;
+    json_t* order;
+    json_array_foreach(data, i, order)
+    {
+        json_t* embedded = json_object_get(json_object_get(order, "position"), "id");
+        if (!embedded || json_is_null(embedded))
+        {
+            continue;
+        }
+        json_t* row = json_array_get(out, i);
+        json_t* existing = json_object_get(row, "position_id");
+        if ((!json_is_integer(embedded) && !json_string_length(embedded)) || json_string_length(embedded) > 128 ||
+            (existing && !json_equal(existing, embedded)) || json_object_set(row, "position_id", embedded))
+        {
+            json_decref(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
 // Do not infer the base lot from a price tick, the maintenance rate from
 // leverage or a margin floor from a notional. Keep the units distinct.
 static bool contract_limits(json_t* entry)
 {
-    static const char* const names[][4] = {
-        {"min_size", "minSize", "min_base_amount", "minBaseAmount"},
+    static const char* const names[][6] = {
+        {"min_size", "minSize", "min_base_amount", "minBaseAmount", "min_size_base"},
         {"step_size", "stepSize", "base_amount_step", "baseAmountStep"},
         {"min_notional", "minNotional", "min_notional_quote", "minNotionalQuote"},
-        {"min_margin_quote", "minMarginQuote", "min_margin", "minMargin"},
+        {"min_margin_quote", "minMarginQuote", "min_margin", "minMargin", "min_size_quote"},
+        {"max_margin_quote", "max_size_quote"},
         {"max_leverage", "maxLeverage"},
         {"maintenance_margin_rate", "maintenanceMarginRate"},
         {"tick_size", "tickSize"},
-        {"taker_fee_rate", "takerFeeRate"},
+        // Perps deducts notional * taker_fee_pct from the committed amount.
+        // Despite the suffix the value in the sizing formula is a fraction.
+        {"taker_fee_rate", "takerFeeRate", "taker_fee_pct"},
+        {"tpsl_buffer_pct"},
+        {"size_decimals"},
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
     {
         const char* key = names[i][0];
         int64_t previous = -1;
-        for (size_t j = 0; j < 4 && names[i][j]; j++)
+        for (size_t j = 0; names[i][j]; j++)
         {
             json_t* raw = json_object_get(entry, names[i][j]);
             if (!raw || json_is_null(raw))
@@ -430,8 +471,12 @@ static bool contract_limits(json_t* entry)
             }
             json_t* number = json_is_integer(raw) ? json_sprintf("%lld", (long long)json_integer_value(raw)) : json_incref(raw);
             int64_t units;
-            bool ok = market_units(number, &units) && (units || !strcmp(key, "taker_fee_rate")) &&
+            bool zero_allowed = !strcmp(key, "taker_fee_rate") || !strcmp(key, "tpsl_buffer_pct") ||
+                                !strcmp(key, "size_decimals");
+            bool ok = market_units(number, &units) && (units || zero_allowed) &&
                       (previous < 0 || units == previous) &&
+                      (strcmp(key, "taker_fee_rate") || units <= 10000000) &&
+                      (strcmp(key, "size_decimals") || (units <= 800000000 && units % 100000000 == 0)) &&
                       (strcmp(key, "maintenance_margin_rate") || units < 100000000) &&
                       (strcmp(key, "max_leverage") || units >= 100000000) &&
                       !json_object_set(entry, key, number);
@@ -443,7 +488,7 @@ static bool contract_limits(json_t* entry)
             previous = units;
         }
     }
-    return true;
+    return !json_is_null(json_object_get(entry, "taker_fee_pct"));
 }
 
 static json_t* project(json_t* ready, json_t* balance, json_t* contracts, json_t* selected,
@@ -451,21 +496,27 @@ static json_t* project(json_t* ready, json_t* balance, json_t* contracts, json_t
 {
     const char* accounts[] = {"type", "asset", "currency", "available", "available_balance", "balance", NULL};
     const char* specs[] = {"contract_id", "id", "contract_name", "name", "max_leverage", "min_margin_quote",
-                           "min_size", "step_size", "min_notional", "maintenance_margin_rate", "tick_size", "taker_fee_rate", NULL};
-    const char* prices[] = {"contract_id", "contractId", "price", "rate", "mark_price", "timestamp", "timestamp_ms", NULL};
-    const char* fills[] = {"order_id", "position_id", "contract_id", "status", "filled_price",
-                           "filled_base_amount", "total_fee_charged", "pnl_quote", NULL};
+                           "min_size", "step_size", "min_notional", "maintenance_margin_rate", "tick_size", "taker_fee_rate",
+                           "max_margin_quote", "size_decimals", "tpsl_buffer_pct", NULL};
+    const char* prices[] = {"contract_id", "contractId", "price", "rate", "mark_price", "timestamp", "timestamp_ms", "candle_interval", NULL};
     const char* exposure[] = {"id", "contract_name", "status", "side", "value_base", "avg_entry_price",
                               "funding_paid_quote", "notional_quote", NULL};
     const char* totals[] = {"net_pnl_quote", "net_result_quote", "total_fee_quote", "funding_paid_quote", "daily_loss_quote", NULL};
 
-    return json_pack("{s:{s:b,s:I},s:o,s:o,s:o,s:o,s:o,s:o,s:o}",
-                     "readiness", "ready", json_is_true(json_object_get(ready, "ready")),
-                     "issues", (json_int_t)json_array_size(json_object_get(ready, "issues")),
-                     "accounts", rows(json_object_get(balance, "accounts"), accounts),
-                     "contracts", rows(contracts, specs), "contract", fields(selected, specs),
-                     "rate", fields(rate, prices), "orders", rows(orders, fills), "positions", position_rows(positions, exposure),
-                     "results", fields(results, totals));
+    json_t* snapshot = json_pack("{s:{s:b,s:I},s:o,s:o,s:o,s:o,s:o,s:o,s:o}",
+                                 "readiness", "ready", json_is_true(json_object_get(ready, "ready")),
+                                 "issues", (json_int_t)json_array_size(json_object_get(ready, "issues")),
+                                 "accounts", rows(json_object_get(balance, "accounts"), accounts),
+                                 "contracts", rows(contracts, specs), "contract", fields(selected, specs),
+                                 "rate", fields(rate, prices), "orders", order_rows(orders), "positions", position_rows(positions, exposure),
+                                 "results", fields(results, totals));
+    if (json_object_get(selected, "taker_fee_pct") &&
+        json_object_set_new(json_object_get(snapshot, "contract"), "wallet_amount", json_true()))
+    {
+        json_decref(snapshot);
+        return NULL;
+    }
+    return snapshot;
 }
 
 static json_t* check_readiness(struct walt_client* c, json_t* empty)
@@ -544,12 +595,32 @@ json_t* walt_candles(struct walt_client* c, json_t* arguments)
     return call(c, "perps_candles", arguments);
 }
 
+static json_t* catalogue(struct walt_client* c, const char* symbol)
+{
+    const char* name = "perps_list_contracts";
+    json_t* props = json_object_get(json_object_get(c->catalog, name), "properties");
+    bool filter = symbol && *symbol && json_object_get(props, "symbols");
+    json_t* args = filter ? json_pack("{s:[s]}", "symbols", symbol) : json_object();
+    json_t* contracts = args ? list(c, name, "contracts", args) : NULL;
+    json_decref(args);
+    return contracts;
+}
+
 static json_t* signal_once(struct walt_client* c, const json_t* plan)
 {
     json_t* empty = json_object();
     json_t* ready = check_readiness(c, empty);
     json_t* overview = ready ? call(c, "perps_market_overview", empty) : NULL;
-    json_t* contracts = overview ? list(c, "perps_list_contracts", "contracts", empty) : NULL;
+    json_t* contracts = overview ? catalogue(c, text(plan, "symbol")) : NULL;
+    size_t i;
+    json_t* entry;
+    json_array_foreach(contracts, i, entry)
+    {
+        if (!contract_limits(entry))
+        {
+            json_object_set_new(entry, "active", json_false());
+        }
+    }
     json_t* result = contracts ? walt_select_signal(c, plan, contracts, overview) : NULL;
     json_decref(contracts);
     json_decref(overview);
@@ -733,12 +804,165 @@ json_t* walt_orders(struct walt_client* c, const char* symbol)
     return result;
 }
 
+// Result totals are scoped to this request. A seven-day default or a null
+// funding result cannot be used to pass the owner's daily loss check.
+static json_t* day_results(struct walt_client* c)
+{
+    const char* tool = "perps_trade_results";
+    json_t* props = json_object_get(json_object_get(c->catalog, tool), "properties");
+    bool daily = json_object_get(props, "days") != NULL;
+    json_t* args = daily ? json_pack("{s:i}", "days", 1) : json_object();
+    if (json_object_get(props, "tradesLimit") && json_object_set_new(args, "tradesLimit", json_integer(0)))
+    {
+        json_decref(args);
+        return NULL;
+    }
+
+    json_t* result = args ? call(c, tool, args) : NULL;
+    json_decref(args);
+    if (!result || !daily)
+    {
+        return result;
+    }
+
+    json_t* totals = json_object_get(result, "totals");
+    json_t* net = json_object_get(totals, "result_after_fees_and_funding");
+    if (json_is_integer(net))
+    {
+        net = json_sprintf("%lld", (long long)json_integer_value(net));
+    }
+    else
+    {
+        json_incref(net);
+    }
+    const char* value = json_string_value(net);
+    json_t* funding = json_object_get(totals, "funding");
+    json_t* out = json_object();
+    if (value && *value && (!funding || json_is_integer(funding) || json_string_length(funding)))
+    {
+        const char* magnitude = value + (*value == '-');
+        size_t whole = strspn(magnitude, "0123456789");
+        const char* tail = magnitude + whole;
+        size_t places = *tail == '.' ? strspn(tail + 1, "0123456789") : 0;
+        if (whole && whole <= 14 && (!*tail || (places && places <= 12 && !tail[places + 1])) &&
+            (json_object_set(out, "net_result_quote", net) ||
+             json_object_set_new(out, "daily_loss_quote", json_string(*value == '-' ? magnitude : "0"))))
+        {
+            json_decref(out);
+            out = NULL;
+        }
+    }
+    json_decref(net);
+    json_decref(result);
+    return out;
+}
+
+static bool matching_contract(json_t* response, json_t* selected)
+{
+    json_t* id = first(selected, "contract_id", "id");
+    json_t* snake = json_object_get(response, "contract_id");
+    json_t* camel = json_object_get(response, "contractId");
+    json_t* market = json_object_get(response, "market_id");
+    json_t* expected = json_object_get(selected, "market_id");
+    return id && (!snake || json_equal(snake, id)) && (!camel || json_equal(camel, id)) &&
+           (!market || !expected || json_equal(market, expected));
+}
+
+// market_id identifies a price series and need not equal contract_id.
+// The start of the still-forming candle is a conservative lower bound
+// on the observation time. Never substitute the time of receipt.
+static bool confirm_minute(json_t* selected, json_t* rate, json_t* candles, json_int_t server)
+{
+    struct timespec local;
+    if (!server || clock_gettime(CLOCK_REALTIME, &local))
+    {
+        return false;
+    }
+    json_int_t now = (json_int_t)local.tv_sec * 1000 + local.tv_nsec / 1000000;
+    json_t* series = json_object_get(rate, "market_id");
+    json_t* bars = json_object_get(candles, "candles");
+    json_t* bar = json_array_get(bars, 0);
+    json_int_t start = walt_time_ms(json_object_get(bar, "t"));
+    int64_t quote;
+    int64_t close;
+    if (server < now - 10000 || server > now + 2000 ||
+        (!json_is_integer(series) && !json_string_length(series)) || json_integer_value(series) < 0 ||
+        !json_equal(series, json_object_get(candles, "market_id")) || !matching_contract(candles, selected) ||
+        strcmp(text(candles, "interval"), "1m") || json_array_size(bars) != 1 ||
+        start != server - server % 60000 || start != now - now % 60000 ||
+        !market_units(json_object_get(bar, "c"), &close) || close <= 0 ||
+        !market_units(json_object_get(rate, "rate"), &quote) || quote != close)
+    {
+        return false;
+    }
+    return !json_object_set_new(rate, "candle_interval", json_string("1m")) &&
+           !json_object_set_new(rate, "timestamp_ms", json_integer(start));
+}
+
+static json_t* latest_quote(struct walt_client* c, json_t* selected)
+{
+    json_t* prices = contract_args(c, "perps_latest_rate", selected);
+    bool compact = (json_object_get(selected, "taker_fee_pct") || json_object_get(selected, "min_size_quote")) &&
+                   json_object_get(c->catalog, "get_server_time") && json_object_get(c->catalog, "perps_candles");
+    json_t* args = compact ? contract_args(c, "perps_candles", selected) : NULL;
+    if (!prices || (compact && (!args || json_object_set_new(args, "interval", json_string("1m")) ||
+                                json_object_set_new(args, "limit", json_integer(1)))))
+    {
+        json_decref(args);
+        json_decref(prices);
+        return NULL;
+    }
+
+    json_t* empty = json_object();
+    json_t* rate = NULL;
+    // Keep latest_rate as the last price read before preparation. Refresh
+    // the whole read once if the minute or mark changed between calls.
+    for (int attempt = 0; empty && attempt < 2; attempt++)
+    {
+        json_t* clock = compact ? call(c, "get_server_time", empty) : NULL;
+        json_int_t server = walt_time_ms(json_is_object(clock) ? first(clock, "time", "result") : clock);
+        json_decref(clock);
+        json_t* candles = server ? call(c, "perps_candles", args) : NULL;
+        if (!c->lost_session && !c->restricted && !c->revoked)
+        {
+            rate = call(c, "perps_latest_rate", prices);
+        }
+        json_t* price = json_object_get(rate, "price");
+        json_t* value = json_object_get(rate, "rate");
+        int64_t a;
+        int64_t b;
+        if (!json_is_object(rate) || !matching_contract(rate, selected) ||
+            (price && value && (!market_units(price, &a) || !market_units(value, &b) || a != b)) ||
+            json_object_get(rate, "candle_interval") || json_is_null(json_object_get(rate, "timestamp_ms")) ||
+            json_is_null(json_object_get(rate, "timestamp")))
+        {
+            json_decref(candles);
+            json_decref(rate);
+            rate = NULL;
+            break;
+        }
+        bool dated = first(rate, "timestamp_ms", "timestamp") != NULL;
+        bool retry = !dated && candles && !confirm_minute(selected, rate, candles, server);
+        json_decref(candles);
+        if (!retry || attempt > 0)
+        {
+            break;
+        }
+        json_decref(rate);
+        rate = NULL;
+    }
+    json_decref(args);
+    json_decref(empty);
+    json_decref(prices);
+    return rate;
+}
+
 static json_t* read_once(struct walt_client* c, const char* symbol)
 {
     json_t* empty = json_object();
     json_t* ready = check_readiness(c, empty);
     json_t* balance = ready ? call(c, "balance_get", empty) : NULL;
-    json_t* contracts = balance ? list(c, "perps_list_contracts", "contracts", empty) : NULL;
+    json_t* contracts = balance ? catalogue(c, symbol) : NULL;
     json_object_clear(empty);
 
     json_t* selected = NULL;
@@ -746,11 +970,6 @@ static json_t* read_once(struct walt_client* c, const char* symbol)
     json_t* contract;
     json_array_foreach(contracts, i, contract)
     {
-        if (!contract_limits(contract))
-        {
-            selected = NULL;
-            break;
-        }
         const char* name = text(contract, "contract_name");
         if (!*name)
         {
@@ -758,7 +977,7 @@ static json_t* read_once(struct walt_client* c, const char* symbol)
         }
         if (!strcmp(name, symbol))
         {
-            if (selected)
+            if (selected || !contract_limits(contract) || json_is_false(json_object_get(contract, "active")))
             {
                 selected = NULL;
                 break;
@@ -767,13 +986,12 @@ static json_t* read_once(struct walt_client* c, const char* symbol)
         }
     }
 
-    json_t* prices = selected ? contract_args(c, "perps_latest_rate", selected) : NULL;
-    json_t* rate = prices ? call(c, "perps_latest_rate", prices) : NULL;
-    json_t* filter = rate ? contract_args(c, "perps_list_orders", selected) : NULL;
+    json_t* filter = selected ? contract_args(c, "perps_list_orders", selected) : NULL;
     json_t* orders = filter ? list(c, "perps_list_orders", "orders", filter) : NULL;
     json_t* positions = orders ? list(c, "perps_list_positions", "positions", empty) : NULL;
     json_object_clear(empty);
-    json_t* results = positions ? call(c, "perps_trade_results", empty) : NULL;
+    json_t* results = positions ? day_results(c) : NULL;
+    json_t* rate = results ? latest_quote(c, selected) : NULL;
     json_t* answer = NULL;
     if (results && json_is_object(balance) && json_is_object(rate))
     {
@@ -793,7 +1011,6 @@ static json_t* read_once(struct walt_client* c, const char* symbol)
     json_decref(orders);
     json_decref(filter);
     json_decref(rate);
-    json_decref(prices);
     json_decref(contracts);
     json_decref(balance);
     json_decref(ready);
@@ -819,12 +1036,97 @@ static bool trade_grant(struct walt_client* c)
            !c->revoked && !c->restricted && !c->incompatible && !c->lost_session && c->expiry > time(NULL);
 }
 
-json_t* walt_prepare(struct walt_client* c, json_t* arguments)
+// Walt's amount includes the entry fee. Only the matching risk calculation
+// may select this wire format. Never infer the amount from the catalog alone.
+static json_t* wallet_order(json_t* arguments)
+{
+    json_t* contract = json_object_get(arguments, "contractId");
+    const char* side = text(arguments, "side");
+    json_int_t leverage = json_integer_value(json_object_get(arguments, "leverage"));
+    int64_t amount;
+    int64_t price;
+    int64_t target;
+    int64_t stop;
+    if (json_object_size(arguments) != 7 || !json_is_integer(contract) || json_integer_value(contract) < 0 ||
+        leverage < 1 || !market_units(json_object_get(arguments, "margin"), &amount) || amount <= 0 ||
+        !market_units(json_object_get(arguments, "price"), &price) || price <= 0 ||
+        !market_units(json_object_get(arguments, "takeProfit"), &target) || target <= 0 ||
+        !market_units(json_object_get(arguments, "stopLoss"), &stop) || stop <= 0 ||
+        !((!strcmp(side, "long") && stop < price && price < target) ||
+          (!strcmp(side, "short") && target < price && price < stop)))
+    {
+        return NULL;
+    }
+
+    return json_pack("{s:O,s:s,s:s,s:I,s:O,s:O,s:{s:{s:O},s:{s:O}}}",
+                     "contractId", contract, "type", "market", "side", side, "leverage", leverage,
+                     "price", json_object_get(arguments, "price"), "amount", json_object_get(arguments, "margin"),
+                     "autoClose", "takeProfit", "priceQuote", json_object_get(arguments, "takeProfit"),
+                     "stopLoss", "priceQuote", json_object_get(arguments, "stopLoss"));
+}
+
+static bool supported_value(json_t* schema, json_t* value)
+{
+    json_t* constant = json_object_get(schema, "const");
+    if (constant && !json_equal(constant, value))
+    {
+        return false;
+    }
+
+    json_t* choices = json_object_get(schema, "enum");
+    if (!choices)
+    {
+        return true;
+    }
+    size_t i;
+    json_t* option;
+    json_array_foreach(choices, i, option)
+    {
+        if (json_equal(option, value))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wallet_schema(struct walt_client* c, json_t* order)
+{
+    json_t* schema = json_object_get(c->catalog, "perps_prepare_order_place");
+    json_t* fields = json_object_get(schema, "properties");
+    json_t* protection = json_object_get(fields, "autoClose");
+    json_t* legs = json_object_get(protection, "properties");
+    json_t* close = json_object_get(order, "autoClose");
+    json_t* execute = json_object_get(c->catalog, "perps_execute_operation");
+    json_t* summary = json_object_get(json_object_get(execute, "properties"), "summary");
+    return !strcmp(text(summary, "type"), "string") && compatible(schema, order) &&
+           supported_value(json_object_get(fields, "type"), json_object_get(order, "type")) &&
+           supported_value(json_object_get(fields, "side"), json_object_get(order, "side")) &&
+           compatible(protection, close) &&
+           compatible(json_object_get(legs, "takeProfit"), json_object_get(close, "takeProfit")) &&
+           compatible(json_object_get(legs, "stopLoss"), json_object_get(close, "stopLoss"));
+}
+
+json_t* walt_prepare(struct walt_client* c, json_t* arguments, bool wallet_amount)
 {
     if (!trade_grant(c))
     {
         c->incompatible = true;
         return NULL;
+    }
+
+    if (wallet_amount)
+    {
+        json_t* order = wallet_order(arguments);
+        if (!order || !wallet_schema(c, order))
+        {
+            json_decref(order);
+            c->incompatible = true;
+            return NULL;
+        }
+        json_t* response = call(c, "perps_prepare_order_place", order);
+        json_decref(order);
+        return response;
     }
 
     if (json_object_get(arguments, "positionId"))
@@ -834,17 +1136,27 @@ json_t* walt_prepare(struct walt_client* c, json_t* arguments)
     return call(c, "perps_prepare_order_place", arguments);
 }
 
-json_t* walt_inspect(struct walt_client* c)
+static bool preview_valid(struct walt_client* c)
 {
-    if (!trade_grant(c) || !*text(c->prepared, "intentId"))
+    struct timespec now;
+    return trade_grant(c) && c->prepared && c->preview_job && !clock_gettime(CLOCK_REALTIME, &now) &&
+           c->preview_until > (json_int_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+json_t* walt_inspect(struct walt_client* c, json_t* arguments, bool wallet_amount)
+{
+    json_t* result = json_object_get(c->prepared, "result");
+    if (!preview_valid(c) || !*text(result, "intentId") || !json_is_true(json_object_get(result, "requiresConfirmation")) ||
+        wallet_amount != json_is_true(json_object_get(c->prepared, "wallet_amount")) ||
+        !json_equal(arguments, json_object_get(c->prepared, "arguments")))
     {
         return NULL;
     }
 
-    json_t* args = json_pack("{s:O}", "intentId", json_object_get(c->prepared, "intentId"));
+    json_t* args = json_pack("{s:O}", "intentId", json_object_get(result, "intentId"));
     json_t* response = call(c, "perps_get_trading_intent", args);
     json_decref(args);
-    if (!json_equal(json_object_get(response, "intentId"), json_object_get(c->prepared, "intentId")))
+    if (!json_equal(json_object_get(response, "intentId"), json_object_get(result, "intentId")))
     {
         json_decref(response);
         return NULL;
@@ -854,28 +1166,40 @@ json_t* walt_inspect(struct walt_client* c)
 
 static json_t* execution_args(struct walt_client* c, bool automatic)
 {
-    struct timespec now;
-    if (!trade_grant(c) || !c->preview_job || !*text(c->prepared, "confirmationToken") ||
-        json_is_true(json_object_get(c->prepared, "requiresConfirmation")) ||
-        (automatic && (!c->allow_auto || !c->autonomous || !c->prepared_auto)) ||
-        clock_gettime(CLOCK_REALTIME, &now) || c->preview_until <= (json_int_t)now.tv_sec * 1000 + now.tv_nsec / 1000000)
+    json_t* result = json_object_get(c->prepared, "result");
+    if (!preview_valid(c) || !*text(result, "confirmationToken") ||
+        json_is_true(json_object_get(result, "requiresConfirmation")) ||
+        (automatic && (!c->allow_auto || !c->autonomous || !c->prepared_auto)))
     {
         return NULL;
     }
 
-    return json_pack("{s:O,s:O}", "summary", json_object_get(c->prepared, "summary"),
-                     "confirmationToken", json_object_get(c->prepared, "confirmationToken"));
+    // The summary is an opaque part of the one-shot capability. Keep it
+    // byte-for-byte, even if the UI shows locally calculated details too.
+    return json_pack("{s:O,s:O}", "summary", json_object_get(result, "summary"),
+                     "confirmationToken", json_object_get(result, "confirmationToken"));
 }
 
 bool walt_executable(struct walt_client* c, bool automatic)
 {
     json_t* args = execution_args(c, automatic);
-    json_t* summary = json_object_get(c->prepared, "summary");
-    const char* prepare = json_object_get(summary, "positionId") ? "perps_prepare_auto_close_set" : "perps_prepare_order_place";
-    bool ok = compatible(json_object_get(c->catalog, prepare), summary) &&
-              compatible(json_object_get(c->catalog, "perps_execute_operation"), args);
+    bool ok = compatible(json_object_get(c->catalog, "perps_execute_operation"), args);
     json_decref(args);
-    return ok;
+    if (!ok)
+    {
+        return false;
+    }
+
+    json_t* arguments = json_object_get(c->prepared, "arguments");
+    if (json_is_true(json_object_get(c->prepared, "wallet_amount")))
+    {
+        json_t* order = wallet_order(arguments);
+        bool valid = !automatic && order && wallet_schema(c, order);
+        json_decref(order);
+        return valid;
+    }
+    const char* prepare = json_object_get(arguments, "positionId") ? "perps_prepare_auto_close_set" : "perps_prepare_order_place";
+    return compatible(json_object_get(c->catalog, prepare), arguments);
 }
 
 static json_t* order_id(json_t* response)

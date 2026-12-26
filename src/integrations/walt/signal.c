@@ -92,8 +92,9 @@ static const char* name_of(json_t* contract)
 static json_t* find_contract(json_t* contracts, json_t* market)
 {
     const char* name = name_of(market);
+    const char* ticker = text(market, "ticker");
     json_t* id = field(market, "contract_id", "contractId");
-    if (!*name && !id)
+    if (!*name && !id && !*ticker)
     {
         return NULL;
     }
@@ -104,7 +105,10 @@ static json_t* find_contract(json_t* contracts, json_t* market)
     json_array_foreach(contracts, i, entry)
     {
         json_t* candidate = field(entry, "contract_id", "id");
-        if ((*name && strcmp(name, name_of(entry))) || (id && !json_equal(id, candidate)))
+        const char* symbol = name_of(entry);
+        size_t base = strcspn(symbol, "-");
+        if ((*name && strcmp(name, symbol)) || (id && !json_equal(id, candidate)) ||
+            (*ticker && strcmp(symbol, ticker) && (strlen(ticker) != base || strncmp(symbol, ticker, base))))
         {
             continue;
         }
@@ -273,6 +277,7 @@ static json_t* analyze(json_t* contract, json_t* reply, const char* frame, json_
     int64_t fee;
     json_t* id = field(reply, "contract_id", "contractId");
     if ((id && !json_equal(id, field(contract, "contract_id", "id"))) ||
+        (json_object_get(contract, "market_id") && !json_equal(json_object_get(reply, "market_id"), json_object_get(contract, "market_id"))) ||
         (*text(reply, "interval") && strcmp(text(reply, "interval"), frame)) ||
         !market_units(field(contract, "tick_size", "tickSize"), &tick) || tick <= 0 ||
         !market_units(field(contract, "taker_fee_rate", "takerFeeRate"), &fee) || fee > 10000000)
@@ -345,7 +350,7 @@ json_t* walt_select_signal(struct walt_client* c, const json_t* plan, json_t* co
         return NULL;
     }
     json_int_t now = (json_int_t)clock.tv_sec * 1000 + clock.tv_nsec / 1000000;
-    if (!fresh(overview, now))
+    if (!fresh(overview, now) || json_is_false(json_object_get(overview, "rates_available")))
     {
         return NULL;
     }
@@ -363,7 +368,7 @@ json_t* walt_select_signal(struct walt_client* c, const json_t* plan, json_t* co
         size_t base = strspn(symbol, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
         if (!base || base > 15 || strcmp(symbol + base, "-USDC") ||
             (*requested && strcmp(symbol, requested)) || (!*requested && !strcmp(symbol, exclude)) ||
-            !fresh(market, now) || json_is_false(json_object_get(market, "active")))
+            !fresh(market, now) || json_is_false(json_object_get(market, "active")) || json_is_null(json_object_get(market, "rate")))
         {
             continue;
         }

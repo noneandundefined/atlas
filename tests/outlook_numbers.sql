@@ -20,6 +20,8 @@ DECLARE
     body text;
     malformed jsonb;
     compact jsonb;
+    native jsonb;
+    sized jsonb;
 BEGIN
     ASSERT outlook_terms('что скажешь про linkusdt?',pair)=pair;
     ASSERT outlook_terms('как тебе LINKUSDT?',params)=pair;
@@ -96,6 +98,20 @@ BEGIN
     ASSERT wallet_outlook(compact#-'{contract,tick_size}',symbol,params,NULL) LIKE '%не хватает шага%';
     ASSERT wallet_outlook(snap||'{"accounts":[{"type":"main","currency":"USDT","available":"99999"}]}',symbol,pair,NULL)
         NOT LIKE '%99999%';
+    -- Four times one dollar no longer buys 0.1 units at 40 when the
+    -- opening fee comes out of that dollar. Respect the per-order ceiling.
+    native := snap||jsonb_build_object('contract',(c-'min_notional')||
+        '{"wallet_amount":true,"min_margin_quote":"1","max_margin_quote":"1","size_decimals":3}'::jsonb);
+    sized := wallet_margin(native,symbol,41.2,NULL,'open',NULL);
+    ASSERT sized @> '{"margin":"1","leverage":"5","wallet_amount":true}',sized;
+    ASSERT wallet_margin(jsonb_set(native,'{contract,max_margin_quote}','"0.99"'),symbol,41.2,NULL,'open',NULL)
+        ->>'error'='funds';
+    body := wallet_outlook(native,symbol,params-'goal'-'days',NULL);
+    ASSERT body LIKE '%Комиссия за вход входит%0.124 LINK%4.96 USDC%',body;
+    ASSERT wallet_outlook(native,symbol,params||'{"leverage":"4"}',NULL) LIKE '%меньше минимума%';
+    ASSERT walt_projection(native||'{"rate":{"rate":"40","timestamp_ms":1,"candle_interval":"1m"}}',symbol) IS NULL;
+    ASSERT walt_projection(native||'{"rate":{"rate":"40","candle_interval":"1m"}}',symbol) IS NULL;
+    ASSERT walt_projection(jsonb_set(native,'{rate,rate}','"39"'),symbol) IS NULL;
     FOR malformed IN SELECT value FROM jsonb_array_elements('[
         {"margin":"NaN"},{"leverage":"3.1"},{"margin":"0"},{"margin":1},{"stop_pct":"-1"},
         {"pair":"AVAXUSDT"},{"side":"invalid"},{"days":"2.1"},{"goal":null},{"action":"trade"}

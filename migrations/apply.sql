@@ -65,3 +65,4 @@
 \ir 065_distinct_market_news.sql
 \ir 066_market_outlook.sql
 \ir 067_wallet_reference_price.sql
+\ir 068_wallet_market_orders.sql

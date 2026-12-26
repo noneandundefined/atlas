@@ -171,9 +171,100 @@ def outlook_cases(port):
         print("Wallet outlook: public sources, private contract, grounded scenario, injection and no trades ok", flush=True)
 
 
+def native_wallet_cases(port):
+    """Public Walt tool schemas with a rate that has no timestamp."""
+    def native(**flags):
+        return fixture_live(native_wallet=True, **flags)
+
+    def confirmed(topic, number, item, name, side, contract):
+        before = native(reset_calls=True)["executions"]
+        click(port, item, number, name, topic)
+        ticket = reply_for(number)
+        body = ticket[1]["text"]
+        assert f"Walt {side} " in body and "TP" in body and "SL" in body and "$1.00" in body, body
+        assert "Ставка taker 0.05%" in body and "Предпросмотр Wallet" in body, body
+        assert sql(f"SELECT projection ? 'wallet_summary' FROM walt_previews WHERE job_id={ticket[0]}") == "f"
+        prepared = native()
+        assert prepared["orders"] == 0 and prepared["executions"] == before
+        calls = prepared["calls"]
+        assert {"perps_list_contracts", "perps_latest_rate", "perps_candles", "perps_trade_results",
+                "perps_prepare_order_place"} <= set(calls), calls
+        prepare = calls.index("perps_prepare_order_place")
+        assert calls[prepare-3:prepare] == ["get_server_time", "perps_candles", "perps_latest_rate"], calls
+        assert calls.count("perps_prepare_order_place") == 1
+
+        native(reset_calls=True)
+        token = ticket[1]["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
+        click(port, ticket, number+1, name+" — $1.00", topic)
+        result = reply_for(number+1)[1]["text"]
+        assert "исполнена" in result, result
+        assert post(port, callback(number+2, token, ticket[0], topic=topic)) == 200
+        assert sql(f"SELECT count(*) FROM updates WHERE update_id={number+2}") == "0"
+        after = native()
+        assert after["orders"] == 1 and after["executions"] == before+1
+        calls = after["calls"]
+        sent = calls.index("perps_execute_operation")
+        assert {"get_server_time", "perps_latest_rate", "perps_candles"} <= set(calls[:sent]), calls
+        assert {"perps_list_orders", "perps_list_positions"} <= set(calls[sent+1:]), calls
+        levels = "p.target<i.price AND p.stop>i.price" if side == "short" else "p.target>i.price AND p.stop<i.price"
+        assert sql("SELECT count(*) FROM walt_intents i JOIN walt_protection p ON p.entry_id=i.job_id "
+                   f"WHERE i.preview_id={ticket[0]} AND i.arguments->>'side'='{side}' "
+                   f"AND i.arguments->>'contractId'='{contract}' AND i.state='filled' AND NOT i.live "
+                   f"AND i.fee>0 AND p.state='active' AND {levels}") == "1"
+        send(port, number+3, "/forget", topic=topic)
+        press(port, number+3, number+4, "Очистить память", topic=topic)
+        native(reset_orders=True)
+
+    assert ENV["PGHOST"] == "db" and ENV["PGDATABASE"] == "atlas_test"
+    assert ENV.get("ATLAS_TEST_ASSISTANT") == "1"
+    with worker(), worker("--fast"), executor("confirm", "fixture_callback"):
+        topic = 878
+        before = native(reset_orders=True)["executions"]
+        send(port, 87800, "Подключи Wallet", topic)
+        consent(87800, topic, "perps.trade")
+        # Obtain a good chart, then break just the quote or fee read on button press.
+        rejected = ("stale", "stale_clock", "wrong_close", "wrong_market", "missing_fee", "bad_checks",
+                    "unsafe_summary", "daily_limit", "unknown_funding")
+        for number, flag in enumerate(rejected):
+            start = 87801+number*2
+            item = signal(port, start, topic)
+            native(reset_calls=True, **{flag: True})
+            click(port, item, start+1, "↘️ Шорт AVAX", topic)
+            job, reply = reply_for(start+1)
+            after = native()
+            assert reply["text"] and " — $1.00" not in str(reply) and "fixture_confirm_" not in str(reply), flag
+            assert sql(f"SELECT count(*) FROM walt_previews WHERE job_id={job}") == "0", flag
+            assert after["executions"] == before and not after["orders"], flag
+            previewed = "perps_prepare_order_place" in after["calls"]
+            assert previewed == (flag in ("bad_checks", "unsafe_summary")), (flag, after["calls"])
+
+        # A previously valid preview does not authorize stale data at the final tap.
+        click(port, signal(port, 87821, topic), 87822, "↘️ Шорт AVAX", topic)
+        ticket = reply_for(87822)
+        native(reset_calls=True, wrong_close=True)
+        click(port, ticket, 87823, "↘️ Шорт AVAX — $1.00", topic)
+        assert "исполнена" not in reply_for(87823)[1]["text"]
+        blocked = native()
+        assert blocked["executions"] == before and not blocked["orders"]
+        assert "perps_latest_rate" in blocked["calls"] and "perps_execute_operation" not in blocked["calls"]
+        confirmed(topic, 87825, signal(port, 87824, topic), "↘️ Шорт AVAX", "short", 0)
+
+    with worker(), worker("--fast"), executor("confirm", "fixture_callback"):
+        topic = 879
+        native(reset_orders=True)
+        send(port, 87900, "Подключи Wallet", topic)
+        consent(87900, topic, "perps.trade")
+        click(port, signal(port, 87901, topic), 87902, "⚡ Следующий сигнал", topic)
+        confirmed(topic, 87903, chart(87902), "↗️ Лонг ETH", "long", 2)
+        assert sql("SELECT count(*) FROM outbox WHERE payload::text ~ 'fixture_(bearer|confirm|refresh)_'") == "0"
+        fixture(reset_orders=True)
+        print("Wallet MCP: native minute marks, fees, protected short and long, replay and refusals ok", flush=True)
+
+
 def run(port):
     login_cases(port)
     outlook_cases(port)
+    native_wallet_cases(port)
     topic = 873
     assert ENV.get("ATLAS_TEST_ASSISTANT") == "1"
     with worker(), worker("--fast"), executor("confirm", "fixture_callback"):

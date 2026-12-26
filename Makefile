@@ -32,7 +32,7 @@ $(OUT)/telegram-poll: $(POLLER) $(filter %.h,$(SOURCES)) Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(POLLER) $(LDFLAGS) $(LDLIBS) -o $@
 
 TRADE := src/apps/trade_executor.c src/integrations/walt/oauth.c src/integrations/walt/client.c \
-	src/modules/market/strategy.c src/modules/market/candles.c src/integrations/walt/signal.c \
+	src/modules/market/strategy.c src/modules/market/candles.c src/integrations/walt/signal.c src/integrations/walt/time.c \
          src/storage/db.c $(BOT_API) src/core/config.c src/integrations/http.c
 $(OUT)/trade-executor: $(TRADE) $(filter %.h,$(SOURCES)) $(LIB) Makefile
 	@mkdir -p $(@D)
