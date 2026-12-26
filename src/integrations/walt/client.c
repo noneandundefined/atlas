@@ -410,7 +410,7 @@ static json_t* position_rows(json_t* data, const char* const names[])
 // and the position id independently even when the latter is nested.
 static json_t* order_rows(json_t* data)
 {
-    const char* fills[] = {"order_id", "position_id", "contract_id", "status", "filled_price",
+    const char* fills[] = {"order_id", "position_id", "contract_id", "status", "side", "category", "filled_price",
                            "filled_base_amount", "total_fee_charged", "pnl_quote", NULL};
     json_t* out = rows(data, fills);
     if (!out)

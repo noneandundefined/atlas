@@ -488,7 +488,7 @@ static json_t* model_select(struct tool_context* context, json_t* menu, const ch
         return notice("Напиши /ask и короткое описание задачи.");
     }
 
-    if (!json_is_true(json_object_get(json_object_get(profile, "capabilities"), "tools")))
+    if (!provider_tools_enabled(profile))
     {
         return notice(provider_error("tools"));
     }

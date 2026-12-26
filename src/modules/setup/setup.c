@@ -7,9 +7,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool ascii_word(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
 static bool secret_like(const char* text)
 {
-    static const char* patterns[] = {"sk-", "AIza", "Bearer ", "api_key", "api-key", "ghp_", "token=",
+    static const char* patterns[] = {"AIza", "Bearer ", "api_key", "api-key", "ghp_", "token=",
                                      "-----BEGIN", "atlas-local-fixture", "tc_live_", "tc_test_"};
 
     for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++)
@@ -20,7 +25,17 @@ static bool secret_like(const char* text)
         }
     }
 
-    return strlen(text) >= 32 && !strpbrk(text, " ./:\n");
+    // Match credential tokens, not UTF-8 byte lengths or the tail of "risk-reward".
+    for (const char* start = text; (start = strstr(start, "sk-")); start += 3)
+    {
+        if ((start == text || !ascii_word(start[-1])) && ascii_word(start[3]))
+        {
+            return true;
+        }
+    }
+
+    size_t length = strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+=-");
+    return length >= 32 && !text[length];
 }
 
 bool setup_assistant_enabled(void)
@@ -35,6 +50,13 @@ bool setup_filter_input(json_t* event, const json_t* context)
     const char* text = json_text(event, "text");
     const char* prompt = json_text(context, "action");
 
+    // Optional numeric follow-ups are matched to the current project in enqueue.
+    // A different request must still be able to start a new conversation.
+    if (!strcmp(prompt, "wallet_outlook"))
+    {
+        prompt = "";
+    }
+
     if (!*text || !strcmp(text, "/start") || !strcmp(text, "/help") ||
         !strcmp(text, "/providers") || !strcmp(text, "/cancel") ||
         !strcmp(text, "/status") || !strcmp(text, "/mcp") || !strcmp(text, "/walt account") ||
@@ -44,15 +66,20 @@ bool setup_filter_input(json_t* event, const json_t* context)
     }
 
     bool active = json_is_true(json_object_get(context, "active"));
-    bool skip = secret_like(text) || (!active && !*prompt);
+    bool suspect = secret_like(text);
+    bool skip = suspect || (!active && !*prompt);
 
-    // Keep private prose out of legacy command, reply-to and prompt recognisers.
-    // Typed credentials and configuration forms are handled separately.
-    bool conversation = !*prompt || !strcmp(prompt, "learn_topic") || !strcmp(prompt, "dialog_argument") ||
-                        !strcmp(prompt, "learn_zone");
-    if (setup_assistant_enabled() && conversation && *text != '/' && !strcmp(json_text(event, "kind"), "text") &&
-        !json_object_get(event, "file_id") && !secret_like(text) && json_is_true(json_object_get(context, "profile")))
+    // An active, scoped question owns the next answer before intent selection.
+    if (setup_assistant_enabled() && !*prompt && *text != '/' && !strcmp(json_text(event, "kind"), "text") &&
+        !json_object_get(event, "file_id") && !suspect && json_is_true(json_object_get(context, "profile")))
     {
+        // Pin the allowed destination before the worker can be restarted with another database.
+        const char* source = getenv("ATLAS_TELEGRAM_NOTION_SOURCE");
+        if (source && *source && json_object_set_new(event, "notion_source", json_string(source)))
+        {
+            return false;
+        }
+
         return !json_object_set_new(event, "kind", json_string("assistant"));
     }
 
@@ -73,7 +100,8 @@ bool setup_filter_input(json_t* event, const json_t* context)
         // prefix for older clients and the strict syntax for setup secrets.
         if (!skip && active && text[0] != '/' &&
             (!strcmp(prompt, "learn_topic") ||
-             (!strcmp(prompt, "dialog_argument") && strncmp(text, prefix, length) && strlen(text) <= 240)))
+             ((!strcmp(prompt, "dialog_argument") || !strcmp(prompt, "learn_zone")) &&
+              strncmp(text, prefix, length) && strlen(text) <= 240)))
         {
             return !json_object_set(event, "prompt_id", json_object_get(context, "id"));
         }
@@ -95,7 +123,6 @@ bool setup_filter_input(json_t* event, const json_t* context)
         return true;
     }
 
-    bool suspect = secret_like(text);
     return !json_object_del(event, "text") &&
            !json_object_set_new(event, "input_skipped", json_boolean(suspect || *prompt));
 }
@@ -149,6 +176,12 @@ static json_t* home(json_t* message, bool active)
 {
     json_t* reply = page(message);
     const char* models = tooken_enabled() && provider_direct() ? "🤖 Tooken Club" : "🤖 Провайдеры";
+    if (active && setup_assistant_enabled() && json_object_set_new(reply, "shortcuts", json_true()))
+    {
+        json_decref(reply);
+        return NULL;
+    }
+
     return finish(reply, reply && add(reply, models, "providers", NULL) &&
                              (!active || add(reply, "🔌 Интеграции", "mcp_home", NULL)));
 }

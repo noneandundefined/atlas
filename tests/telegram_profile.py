@@ -29,6 +29,41 @@ def rejected(text, field):
         docker.assert_not_called()
 
 
+def notion_profile():
+    source = "ee5695f1-d287-4be2-b704-89c075bb09dd"
+    vault = tg.ENV_FILE.parent/"notion"
+    notion = BOT+f"ATLAS_TELEGRAM_NOTION_SOURCE={source}\nATLAS_TELEGRAM_NOTION_VAULT={vault}\n"
+    rejected(BOT+"ATLAS_TELEGRAM_NOTION_WRITES=yes", "ATLAS_TELEGRAM_NOTION_WRITES")
+    rejected(BOT+"ATLAS_TELEGRAM_NOTION_WRITES=true", "ATLAS_TELEGRAM_NOTION_SOURCE")
+    rejected(notion.replace(source, "https://example.test/"), "ATLAS_TELEGRAM_NOTION_SOURCE")
+    rejected(notion.replace(str(vault), "relative"), "ATLAS_TELEGRAM_NOTION_VAULT")
+    rejected(notion, "ATLAS_TELEGRAM_NOTION_VAULT")
+    vault.mkdir(mode=0o700)
+    with patch.object(tg, "WORKER_UID", os.geteuid()+1):
+        rejected(notion, "ATLAS_TELEGRAM_NOTION_VAULT")
+    # The validation test runs without root and never opens a credential.
+    with patch.object(tg, "WORKER_UID", os.geteuid()):
+        vault.chmod(0o755)
+        rejected(notion, "ATLAS_TELEGRAM_NOTION_VAULT")
+        vault.chmod(0o700)
+        link = vault.with_name("link")
+        link.symlink_to(vault)
+        rejected(notion.replace(str(vault), str(link)), "ATLAS_TELEGRAM_NOTION_VAULT")
+        tg.ENV_FILE.write_text(notion+"ATLAS_BOARD_WRITES=true\nATLAS_CONNECTOR_VAULT=/tmp/ignored\n")
+        readonly, _, _, catalog = tg.profile()
+        assert readonly["ATLAS_TELEGRAM_NOTION_WRITES"] == "false"
+        assert "ATLAS_TELEGRAM_NOTION_SOURCE" not in readonly
+        assert readonly["ATLAS_CONNECTOR_VAULT"] == str(vault)
+        assert set(catalog["office"]) == {"notion"} and catalog["office"]["notion"]["source"] == source
+        tg.ENV_FILE.write_text(notion+"ATLAS_TELEGRAM_NOTION_WRITES=true\n")
+        writable, _, _, catalog = tg.profile()
+        assert writable["ATLAS_TELEGRAM_NOTION_WRITES"] == "true"
+        assert writable["ATLAS_TELEGRAM_NOTION_SOURCE"] == source
+        tg.ENV_FILE.write_text(notion.replace(source, "d"+source[1:]))
+        assert tg.profile()[0]["ATLAS_PROVIDER_CONFIG_DIR"] != writable["ATLAS_PROVIDER_CONFIG_DIR"]
+        return readonly, writable
+
+
 def validation():
     rejected("OWNER_TELEGRAM_ID=555\n", "TELEGRAM_BOT_TOKEN")
     rejected(BOT.replace("123:", ""), "TELEGRAM_BOT_TOKEN")
@@ -38,16 +73,28 @@ def validation():
     rejected(BOT+"TELEGRAM_WEBHOOK_SECRET=invalid!", "TELEGRAM_WEBHOOK_SECRET")
     rejected(BOT+"export TELEGRAM_BOT_TOKEN=synthetic", "повторяется")
     rejected(BOT+"JOB_LEASE_SECONDS=3601", "JOB_LEASE_SECONDS")
+    rejected(BOT+"ATLAS_TELEGRAM_PUBLISH_MODE=live", "ATLAS_TELEGRAM_PUBLISH_MODE")
+    rejected(BOT+"ATLAS_TELEGRAM_MARKET=fixture", "ATLAS_TELEGRAM_MARKET")
+    rejected(BOT+"ATLAS_TELEGRAM_TOOL_MODEL=unknown", "ATLAS_TELEGRAM_TOOL_MODEL")
+    tg.ENV_FILE.write_text(BOT+"ATLAS_TELEGRAM_TOOL_MODEL=deepseek-v4.1-flash-1214\n")
+    assert tg.profile()[0]["ATLAS_TELEGRAM_TOOL_MODEL"] == "deepseek-v4.1-flash-1214"
+    tg.ENV_FILE.write_text(BOT+"ATLAS_TELEGRAM_MARKET=direct\n")
+    assert tg.profile()[0]["ATLAS_TELEGRAM_MARKET"] == "direct"
+    tg.ENV_FILE.write_text(BOT+"ATLAS_TELEGRAM_PUBLISH_MODE=auto\n")
+    assert tg.profile()[0]["ATLAS_TELEGRAM_PUBLISH_MODE"] == "auto"
     for provider in ("openai", "deepseek", "gemini"):
         rejected(BOT+MODEL.replace("Tooken Club", provider), "ATLAS_CHAT_PROVIDER")
     rejected(BOT+MODEL.replace("=100", "=0"), "ATLAS_TURN_MICROUSD")
     rejected(BOT+MODEL.replace("=1\n", "=-1\n"), "ATLAS_INPUT_MICROUSD_PER_1000")
     rejected(BOT+MODEL.replace("=fixture", "=tc_live_synthetic"), "ATLAS_CHAT_MODEL")
     tg.ENV_FILE.write_text(BOT+"CHANNEL_ID=-1001234567890\nTRADING_MODE=auto\nEXTERNAL_WRITES=true\n"
-                           "WALT_TRANSPORT=fixture\nATLAS_BOARD_WRITES=true\nATLAS_CALENDAR_WRITES=true\n")
+                           "WALT_TRANSPORT=fixture\nATLAS_BOARD_WRITES=true\nATLAS_CALENDAR_WRITES=true\n"
+                           "ATLAS_OFFICE_CONFIG=/etc/ignored\nATLAS_CONNECTOR_VAULT=/tmp/ignored\n")
     settings, _, _, catalog = tg.profile()
+    assert settings["ATLAS_TELEGRAM_MARKET"] == "wallet"
     assert not {"EXTERNAL_WRITES", "CHANNEL_ID", "TRADING_MODE", "WALT_TRANSPORT",
-                "ATLAS_BOARD_WRITES", "ATLAS_CALENDAR_WRITES"} & settings.keys()
+                "ATLAS_BOARD_WRITES", "ATLAS_CALENDAR_WRITES", "ATLAS_OFFICE_CONFIG",
+                "ATLAS_CONNECTOR_VAULT", "ATLAS_TELEGRAM_NOTION_WRITES"} & settings.keys()
     assert catalog["office"] == {}
     assert not tg.HOME.exists()
 
@@ -56,6 +103,7 @@ def validation():
                            .replace("TELEGRAM_BOT_TOKEN=", "TELEGRAM_BOT_TOKEN=123:fixture_only"))
     settings, credentials, _, catalog = tg.profile()
     assert settings["TELEGRAM_BOT_ID"] == "123" and settings["TELEGRAM_WEBHOOK_SECRET"]
+    assert settings["ATLAS_TELEGRAM_MARKET"] == "wallet"
     assert not credentials["key"] and settings["ATLAS_TURN_MICROUSD"] == "10000"
     assert [row for row in catalog["prices"] if row["model"] == "deepseek-v4.1-flash-1214"] == [
         dict(base_url="https://tooken.club/v1", model="deepseek-v4.1-flash-1214",
@@ -77,7 +125,8 @@ def validation():
     assert settings["ATLAS_TURN_MICROUSD"] == "100"
     assert catalog["prices"][0]["base_url"] == "https://tooken.club/v1"
     with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fixture_only", "ATLAS_CHAT_API_KEY": "synthetic",
-                                 "WALT_TRANSPORT": "direct",
+                                 "WALT_TRANSPORT": "direct", "ATLAS_TELEGRAM_NOTION_WRITES": "true",
+                                 "ATLAS_CONNECTOR_VAULT": "/tmp/ignored", "ATLAS_BOARD_WRITES": "true",
                                  "TRADING_MODE": "auto", "EXTERNAL_WRITES": "true",
                                  "JOB_MAX_ATTEMPTS": "999", "COMPOSE_PROFILES": "offline"}):
         with patch.object(subprocess, "run") as execute:
@@ -85,6 +134,8 @@ def validation():
             env = execute.call_args.kwargs["env"]
             assert not {"TELEGRAM_BOT_TOKEN", "ATLAS_CHAT_API_KEY", "JOB_MAX_ATTEMPTS", "COMPOSE_PROFILES"} & env.keys()
             assert not {"TRADING_MODE", "EXTERNAL_WRITES", "WALT_TRANSPORT"} & env.keys()
+            assert not {"ATLAS_TELEGRAM_NOTION_WRITES", "ATLAS_BOARD_WRITES", "ATLAS_CONNECTOR_VAULT"} & env.keys()
+            assert "deploy/office.compose.yaml" not in execute.call_args.args[0]
     tg.ENV_FILE.unlink()
     with patch.object(tg, "run") as docker:
         for action in ("ps", "down"):
@@ -155,6 +206,9 @@ def private_routes(compose):
     assert sql("SELECT count(*) FROM channel_bindings WHERE direct AND prompt_job IS NOT NULL AND channel_id IS NULL") == "1"
     assert "подключить Wallet MCP" in ask(16, "/walt signal")["text"]
     assert "подключить Wallet MCP" in ask(17, "/walt account")["text"]
+    assert "Доска — notion" in ask(18, "/board notion")["text"]
+    services = ask(19, "/services")["text"]
+    assert "Прямой адаптер" in services and "Запись на доску недоступна" in services
     assert sql("SELECT count(*) FROM model_usage") == "0"
     assert sql("SELECT count(*) FROM walt_settings WHERE trading OR mode<>'off' OR policy IS NOT NULL") == "0"
     assert sql("SELECT count(*) FROM walt_requests") == "0"
@@ -171,6 +225,7 @@ def main():
         root = Path(directory)
         tg.HOME = root/"private"
         tg.ENV_FILE = root/".env"
+        readonly, writable = notion_profile()
         validation()
         if "--validation" in sys.argv:
             return
@@ -185,6 +240,9 @@ def main():
         tg.CMD[tg.CMD.index("atlas-telegram")] = "atlas-test-telegram-"+secrets.token_hex(5)
         tg.CMD.extend(["-f", str(isolated)])
         settings = tg.management_settings()
+        tg.check(readonly)
+        tg.check(writable)
+        tg.check(dict(settings, ATLAS_TELEGRAM_MARKET="direct"))
         real_run = tg.run
 
         def compose(*args, **kwargs):

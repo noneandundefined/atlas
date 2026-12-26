@@ -8,7 +8,7 @@ x-private: &private
   PUBLISH_MODE: draft
   EXTERNAL_WRITES: "false"
   TRADING_MODE: "off"
-  ATLAS_MARKET_TRANSPORT: wallet
+  ATLAS_MARKET_TRANSPORT: ${ATLAS_TELEGRAM_MARKET:-wallet}
   ENABLE_MARKET_DEMO: "false"
   ATLAS_FEED_TRANSPORT: direct
   ATLAS_BOARD_WRITES: "false"
@@ -21,6 +21,7 @@ x-sender: &sender
   ATLAS_TOOKEN_IMPORT: "true"
   TELEGRAM_BOT_TOKEN_FILE: /run/telegram/token
   ATLAS_PROVIDER_TRANSPORT: direct
+  ATLAS_TELEGRAM_TOOL_MODEL: ${ATLAS_TELEGRAM_TOOL_MODEL:-}
   CONNECT_TIMEOUT_MS: ${CONNECT_TIMEOUT_MS:-5000}
   REQUEST_TIMEOUT_MS: ${REQUEST_TIMEOUT_MS:-40000}
   ATLAS_PROVIDER_CATALOG: /etc/atlas/providers.json
@@ -52,6 +53,7 @@ services:
       <<: *private
       ATLAS_MCP_CALLBACK: "true"
       ATLAS_TOOKEN_IMPORT: "true"
+      ATLAS_TELEGRAM_NOTION_SOURCE: ${ATLAS_TELEGRAM_NOTION_SOURCE:-}
     volumes:
       - seal:/run/atlas-seal:ro
     healthcheck:
@@ -71,11 +73,14 @@ services:
       - ${ATLAS_PROVIDER_CONFIG_DIR:?run make telegram-up}:/etc/atlas:ro
     environment:
       <<: *sender
-      # The owner must bind the channel and approve each exact draft in Telegram.
+      # Auto is a ceiling. Enabling one schedule also requires a scoped owner decision.
       ATLAS_CHANNEL_BINDING: "true"
-      PUBLISH_MODE: approval
+      PUBLISH_MODE: ${ATLAS_TELEGRAM_PUBLISH_MODE:-approval}
       EXTERNAL_WRITES: "true"
       ATLAS_CREDENTIALS_DIR: /run/atlas-credentials
+      # An empty direct catalog closes the board instead of selecting the emulator.
+      ATLAS_OFFICE_CONFIG: /etc/atlas/office.json
+      ATLAS_BOARD_WRITES: ${ATLAS_TELEGRAM_NOTION_WRITES:-false}
   fast:
     depends_on: !override
       <<: *ready

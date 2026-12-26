@@ -10,7 +10,8 @@ import uuid
 import handoff_check
 from profile import verify
 
-REPORT = Path("artifacts/release/report.md")
+ARTIFACTS = Path(os.environ.get("ATLAS_RELEASE_ARTIFACTS", "artifacts"))
+REPORT = ARTIFACTS / "release/report.md"
 PROJECT = "atlas-release-"+uuid.uuid4().hex[:12]
 COMPOSE = ["docker", "compose", "--env-file", "/dev/null", "-p", PROJECT, "-f", "tests/compose.yaml"]
 CHECK = "atlas-check:release"
@@ -147,7 +148,7 @@ def integration():
 
     step("Резервная копия и восстановление в пустую БД")
     restore_check()
-    passed("Совпали количества миграций, заданий, ожидающих заданий, ответов и внешних операций")
+    passed("Счётчики и ID совпали. Восстановленный воркер выполнил контрольное задание один раз")
 
 
 def restore_check():
@@ -161,15 +162,24 @@ def restore_check():
               "count(*) FILTER(WHERE state='queued'),(SELECT count(*) FROM outbox),"
               "(SELECT count(*) FROM external_operations),"
               "count(*) FILTER(WHERE bot_id=987650068 AND update_id=1 AND state='queued') FROM jobs")
+    probe = "SELECT id,state,attempt FROM jobs WHERE bot_id=987650068 AND update_id=1"
     before = query("atlas_test", counts)
-    if before.split("|")[-1] != "1":
-        raise RuntimeError("restore test update was not pending at backup")
+    original = query("atlas_test", probe)
+    if before.split("|")[-1] != "1" or not re.fullmatch(r"[1-9]\d*\|queued\|0", original):
+        raise RuntimeError(f"probe missing before backup: counts={before}, job={original}")
     db("pg_dump", "-U", "atlas_test", "-Fc", "-f", "/tmp/atlas.dump", "atlas_test")
     db("pg_restore", "--list", "/tmp/atlas.dump")
     db("createdb", "-U", "atlas_test", "-T", "template0", "atlas_restore")
     db("pg_restore", "-U", "atlas_test", "--exit-on-error", "-d", "atlas_restore", "/tmp/atlas.dump")
-    if before != query("atlas_restore", counts):
-        raise RuntimeError("restore mismatch")
+    after = query("atlas_restore", counts)
+    restored = query("atlas_restore", probe)
+    print(f"restore · before={before} job={original}, after={after} job={restored}", flush=True)
+    if before != after or original != restored:
+        raise RuntimeError("restored counters or pending job differ from backup")
+    run(*COMPOSE, "run", "--rm", "--no-deps", "-T", "-e", "PGDATABASE=atlas_restore",
+        "check", "python3", "tests/restore.py", original.split("|")[0])
+    if query("atlas_test", probe) != original:
+        raise RuntimeError("restore worker changed the source database")
 
 
 def main():
@@ -177,9 +187,9 @@ def main():
     try:
         build()
         step("Сценарии владельца и анализ проекта через вебхук")
-        handoff_check.check(release=True)
+        handoff_check.check(release=True, output=ARTIFACTS / "handoff")
         for filename in ("dialogue.md", "notion.md", "lesson.pdf", "models.pdf", "bonds.pdf", "post.txt", "week.pdf"):
-            if not (Path("artifacts/handoff")/filename).stat().st_size:
+            if not (ARTIFACTS / "handoff" / filename).stat().st_size:
                 raise RuntimeError("empty handoff artifact "+filename)
         passed("[Поручение, повтор шага после перезапуска, уроки, авторизация доски, два режима доставки и сверка](../handoff/README.md)")
         try:

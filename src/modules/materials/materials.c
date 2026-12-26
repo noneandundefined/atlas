@@ -524,6 +524,15 @@ static json_t* process_batch(struct batch* batch, json_t* source)
     // Neither OCR nor a prior message can grant attachment access.
     bool vision = captions == 1 && !strncmp(text, "/vision ", 8);
     bool speech = captions == 1 && !strcmp(text, "/transcribe");
+    json_t* analytics = json_object_get(batch->job->task_profiles, "analytics");
+    json_t* capabilities = json_object_get(analytics, "capabilities");
+    if (json_is_true(json_object_get(capabilities, "vision")) &&
+        json_object_set_new(request, "vision_available", json_true()))
+    {
+        json_decref(request);
+        return NULL;
+    }
+
     json_t* reply = vision || speech ? inspect_attachment(batch, request, vision, text)
                                      : run_parser(batch, request);
     if (captions == 1 && !strncmp(text, "/analyze ", 9) && !explain_document(batch, reply, text + 9))
@@ -561,11 +570,6 @@ static json_t* generate_image(struct batch* batch)
 {
     const struct atlas_job* job = batch->job;
     const char* text = json_text(job->event, "text");
-    if (!strcmp(job->action, "image_edit"))
-    {
-        return notice("Опиши правку последнего изображения. Например, «Сделай фон графитовым» или /redraw и инструкция.");
-    }
-
     bool edit = !strncmp(text, "/redraw ", 8) || !strncmp(text, "Сделай фон ", strlen("Сделай фон "));
     json_t* original = NULL;
     if (edit || *job->action)
@@ -573,7 +577,7 @@ static json_t* generate_image(struct batch* batch)
         original = db_generated_image(batch->db, batch->config, job);
         if (!original)
         {
-            return notice("Нет доступного оригинала в этом проекте. Сначала создай изображение через /draw.");
+            return notice("Нет доступного оригинала в этом проекте. Проверь выбранное сообщение или создай изображение через /draw.");
         }
         if (!strcmp(job->action, "image_file"))
         {
@@ -587,6 +591,13 @@ static json_t* generate_image(struct batch* batch)
         {
             json_decref(original);
             return notice("Профиль изображений изменился. Оригинал остался в проекте.");
+        }
+        if (!strcmp(job->action, "image_edit"))
+        {
+            json_t* reply = json_pack("{s:s,s:O}", "text", "Опиши правку этого изображения. Например, «Сделай фон графитовым».",
+                                      "edit_original", json_object_get(original, "id"));
+            json_decref(original);
+            return reply;
         }
     }
 

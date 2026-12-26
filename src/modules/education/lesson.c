@@ -168,6 +168,44 @@ static bool sentence(json_t* text, size_t limit)
            !strstr(value, "://") && !strstr(value, "t.me/") && !strpbrk(value, "0123456789");
 }
 
+static bool add_quiz(json_t* pages, const char* question, const char* first, const char* second,
+                     const char* third, int correct, const char* reason)
+{
+    json_t* quiz = json_pack("{s:s,s:[s,s,s],s:i,s:s}", "question", question, "choices", first, second, third,
+                             "correct", correct, "reason", reason);
+    return quiz && !json_object_set_new(json_array_get(pages, json_array_size(pages) - 1), "quiz", quiz);
+}
+
+// Synthetic whole-ruble examples. No account data or market prices are used.
+static bool exit_levels(json_t* pages, bool alternate)
+{
+    const int entry = alternate ? 200 : 100;
+    const int stop = alternate ? 195 : 98;
+    const int target = alternate ? 215 : 104;
+    const int loss = entry - stop;
+    const int gain = target - entry;
+
+    return section(pages, "Два уровня выхода", json_sprintf("Учебный пример. Купили одну единицу за %d ₽. "
+                                                            "Сравним результат выхода по цели и по стопу без комиссий.",
+                                                            entry)) &&
+           section(pages, "Для чего нужны TP и SL", json_string("Тейк-профит (TP) задаёт цель для фиксации прибыли. "
+                                                                "Стоп-лосс (SL) служит для ограничения убытка.")) &&
+           add_quiz(pages, "Какой уровень связан с ограничением убытка?", "Вход", "SL", "Размер позиции", 1,
+                    "Стоп задаёт условие выхода при движении против позиции.") &&
+           section(pages, "Считаем разницу", json_sprintf("Если исполнение точно по уровням, цель %d ₽ даёт %d − %d = %d ₽. "
+                                                          "Стоп %d ₽ означает потерю %d − %d = %d ₽.",
+                                                          target, target, entry, gain, stop, entry, stop, loss)) &&
+           add_quiz(pages, "От какой цены считаем обе разницы?", "От цены входа", "От нуля", "От вчерашней цены", 0,
+                    "В обоих вариантах сравниваем цену выхода с ценой покупки.") &&
+           section(pages, "Цена исполнения", json_string("Рынок может перескочить уровень. Тогда стоп сработает, "
+                                                         "а сделка пройдёт по другой цене. Итоговый убыток может оказаться больше.")) &&
+           section(pages, "Проверь себя", json_sprintf("Во сколько раз плановый выигрыш больше потери? "
+                                                       "Делим %d ₽ на %d ₽ и получаем %d. Эта величина не показывает вероятность успеха.",
+                                                       gain, loss, gain / loss)) &&
+           add_quiz(pages, "Что мы нашли?", "Доходность за год", "Вероятность выигрыша", "Отношение двух сумм", 2,
+                    "Мы разделили плановый выигрыш на плановую потерю.");
+}
+
 static bool question_valid(json_t* question, const char* body)
 {
     json_t* choices = json_object_get(question, "choices");
@@ -229,7 +267,11 @@ json_t* lesson_sections(const char* tool, const char* topic)
     }
 
     bool ok = false;
-    if (!strncmp(topic, "source ", 7) && topic[7])
+    if (!strcmp(topic, "TP/SL") || !strcmp(topic, "TP/SL alternate"))
+    {
+        ok = exit_levels(pages, !strcmp(topic, "TP/SL alternate"));
+    }
+    else if (!strncmp(topic, "source ", 7) && topic[7])
     {
         ok = section(pages, "Чтение источника", json_string(topic + 7)) &&
              section(pages, "Разбор", json_string("Найди основной тезис и укажи его источник.")) &&

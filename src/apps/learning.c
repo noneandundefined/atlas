@@ -116,8 +116,10 @@ static json_t* generate_topic(PGconn* db, const struct atlas_config* config, con
         }
     }
 
+    bool private_request = json_is_true(json_object_get(job->event, "chat_lesson")) ||
+                           json_object_get(job->event, "assignment_plan");
     json_t* data = content_generate(db, config, job, stopping, "lessons", instruction,
-                                    json_is_true(json_object_get(job->event, "chat_lesson")) ? input : lesson, &usage, &error);
+                                    private_request ? input : lesson, &usage, &error);
     json_decref(input);
     json_t* profile = json_object_get(job->task_profiles, "lessons");
     if (data && !strcmp(field(lesson, "revision_request"), "example"))
@@ -168,7 +170,11 @@ static void complete_assignment(PGconn* db, const struct atlas_config* config, c
     json_t* summary = NULL;
     if (json_is_true(json_object_get(plan, "ready")) && !*stopping && db_renew(db, config, job))
     {
-        draft = editorial_reply(db, config, job, stopping, materials_render);
+        bool publish = *field(plan, "due") != '\0';
+        if (publish)
+        {
+            draft = editorial_reply(db, config, job, stopping, materials_render);
+        }
         if (json_object_get(draft, "usage"))
         {
             json_object_set(reply, "usage", json_object_get(draft, "usage"));
@@ -180,10 +186,16 @@ static void complete_assignment(PGconn* db, const struct atlas_config* config, c
         bool prepared = json_object_get(draft, "material") != NULL;
         const char* task = board ? field(board, "text") : "Статус доски неизвестен.";
         json_t* retry = strstr(task, "https://") ? json_string("") : json_sprintf("\nСверить задачу — /retry_board %lld", (long long)job->id);
-        if (retry)
+        if (retry && !publish)
         {
+            summary = json_sprintf("%s\n\n%s%s", field(reply, "text"), task, json_string_value(retry));
+        }
+        else if (retry)
+        {
+            bool theory = json_object_get(json_object_get(reply, "lesson"), "generated_topic") != NULL;
+            const char* label = theory ? "Учебный черновик без отправки · " : "Черновик ждёт одобрения · ";
             summary = json_sprintf("%s\n\n%s%s\n%s%s\n%s", field(reply, "text"),
-                                   prepared ? "Черновик ждёт одобрения · " : "Не удалось создать черновик. ",
+                                   prepared ? label : "Не удалось создать черновик. ",
                                    prepared ? field(plan, "due") : field(draft, "text"),
                                    task, json_string_value(retry), field(plan, "text"));
         }
@@ -229,7 +241,7 @@ json_t* learning_reply(PGconn* db, const struct atlas_config* config, const stru
     json_t* reply = NULL;
     if (!json_object_get(lesson, "data"))
     {
-        const char* stage = json_object_get(lesson, "sources") ? "Считаю комиссии по твоим материалам…" : "Готовлю урок…";
+        const char* stage = json_array_size(json_object_get(lesson, "sources")) ? "Считаю комиссии по твоим материалам…" : "Готовлю урок…";
         if (!dialog_stage(db, config, job, stopping, &next_draft, stage))
         {
             goto cleanup;
@@ -245,7 +257,29 @@ json_t* learning_reply(PGconn* db, const struct atlas_config* config, const stru
             {
                 goto cleanup;
             }
-            status = generate_topic(db, config, job, stopping, lesson, &result);
+            if ((!strcmp(topic, " TP/SL") || !strcmp(topic, " tp/sl")) && !strcmp(field(lesson, "language"), "ru"))
+            {
+                bool alternate = json_is_true(json_object_get(lesson, "alternate"));
+                if (!strcmp(field(lesson, "revision_request"), "example"))
+                {
+                    alternate = !alternate;
+                }
+
+                json_t* profile = json_object_get(job->task_profiles, "lessons");
+                json_t* model_id = json_object_get(profile, "id");
+                if ((model_id && json_object_set(lesson, "model_id", model_id)) ||
+                    json_object_set_new(lesson, "alternate", json_boolean(alternate)) ||
+                    json_object_set_new(lesson, "local_example", json_true()))
+                {
+                    goto cleanup;
+                }
+                const char* calculation = alternate ? "/study TP/SL alternate" : "/study TP/SL";
+                status = tools_command(db, config, job, "education", calculation, &result);
+            }
+            else
+            {
+                status = generate_topic(db, config, job, stopping, lesson, &result);
+            }
             json_object_del(lesson, "previous_sections");
             json_object_del(lesson, "revision_request");
         }
@@ -277,7 +311,10 @@ json_t* learning_reply(PGconn* db, const struct atlas_config* config, const stru
     }
     if (json_is_true(json_object_get(request, "assignment")) && json_object_get(reply, "lesson"))
     {
-        if (dialog_stage(db, config, job, stopping, &next_draft, "Готовлю черновик и задачу по уроку…"))
+        const char* stage = json_is_true(json_object_get(request, "board_only"))
+                                ? "Готовлю задачу по уроку…"
+                                : "Готовлю черновик и задачу по уроку…";
+        if (dialog_stage(db, config, job, stopping, &next_draft, stage))
         {
             complete_assignment(db, config, job, stopping, reply);
         }

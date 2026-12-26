@@ -62,6 +62,8 @@ DECLARE
     jid bigint := (SELECT id FROM jobs WHERE update_id=101);
     observation bigint;
 BEGIN
+    INSERT INTO action_policies(bot_id,owner_id,board,calendar,channel)
+        VALUES(10,20,false,true,false);
     INSERT INTO channel_policies(space_id,channel_id,mode) VALUES(sid,-10012345,'auto');
     INSERT INTO news_observations(job_id,space_id,source_id,recheck,address,kind,terms,event_key,
         primary_url,title,fact,lexemes,published_at,checked_at)
@@ -85,6 +87,8 @@ BEGIN
         RAISE EXCEPTION 'upgrade did not release quotas or preserve quiet hours';
     END IF;
     IF (SELECT count(*) FROM provider_profiles)<>1 OR
+       NOT EXISTS (SELECT FROM action_policies WHERE bot_id=10 AND owner_id=20
+                   AND NOT board AND calendar AND NOT channel AND NOT paused) OR
        EXISTS (SELECT FROM channel_policies WHERE auto_grant IS NOT NULL) OR EXISTS (SELECT FROM idea_boards) OR
        NOT EXISTS (SELECT FROM post_versions v JOIN post_decisions d ON v.id=d.version_id
            WHERE v.state='approved' AND NOT d.automatic AND v.release_at=d.release_at

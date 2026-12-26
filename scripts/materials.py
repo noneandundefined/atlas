@@ -488,7 +488,13 @@ def process(request):
             body = "\n".join(previews + [line for line in lines if line not in shown])
             text = (("Подпись — "+title[:500]+"\n") if title else "") + "Извлечено из материалов\n" + body[:3300]
             if any(f["source"] == "изображение · OCR" for f in facts):
-                text += "\nДоступно только распознавание текста. График и объекты на изображении не анализировались."
+                text += "\nЛокально распознал только текст. Изображение модели не отправлял."
+                if request.get("vision_available"):
+                    text += (" Разрешаешь передать модели уменьшенную копию? "
+                             "Пришли фото с подписью /vision и вопросом.")
+                else:
+                    text += (" Модель аналитики не принимает фото. "
+                             "Для разбора графика пришли таблицу или опиши значения текстом.")
     if "data" in artifact:
         require(len(payload) <= 5 << 20, LIMIT)
     require(len(json.dumps(artifact, ensure_ascii=False).encode()) < 7 << 20, LIMIT)

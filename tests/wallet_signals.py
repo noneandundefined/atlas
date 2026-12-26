@@ -15,6 +15,12 @@ def fixture_live(**extra):
     return fixture(**dict(settings, **extra))
 
 
+def set_limits(port, topic):
+    for offset, symbol in enumerate(("AVAX-USDC", "ETH-USDC"), 91):
+        body = send(port, topic*100+offset, f"/walt limits {symbol} 20 1 4 100 2 0.01 60 50", topic)
+        assert "сохранены" in body, body
+
+
 def consent(number, topic, scope, expected="connected"):
     intro = reply_for(number)[1]["text"]
     assert scope in intro and "успешно подключён" not in intro
@@ -35,7 +41,9 @@ def consent(number, topic, scope, expected="connected"):
     assert payload["chat_id"] == OWNER and payload["message_thread_id"] == topic
     check_receipt(location, payload["text"])
     assert sql("SELECT u.event->>'wallet_status'" + notice) == expected
-    if expected == "connected":
+    if expected == "connected" and scope == "perps.readonly":
+        assert "только для чтения" in payload["text"]
+    elif expected == "connected":
         assert "Wallet MCP успешно подключён для торговли" in payload["text"]
     elif expected == "limited":
         assert "Доступ к данным подтверждён" in payload["text"] and "успешно подключён для торговли" not in payload["text"]
@@ -86,6 +94,7 @@ def login_cases(port):
             fixture_live(**flags)
             send(port, number, "Подключи Wallet", topic)
             consent(number, topic, "perps.trade", stage)
+        set_limits(port, topic)
         assert "активных заявок" in send(port, 87407, "Покажи мои активные заявки AVAX", topic).lower()
         click(port, signal(port, 87408, topic), 87409, "↘️ Шорт AVAX", topic)
         assert "готовность к торговле" in reply_for(87409)[1]["text"]
@@ -114,7 +123,8 @@ def outlook_cases(port):
         assert sql(f"SELECT count(*) FROM outbox WHERE job_id={job} "
                    "AND kind IN ('local.sendMessage','local.sendPhoto','local.sendDocument')") == "1"
         body = reply["text"]
-        assert "Мой взгляд" in body and "https://avax.example.org/network" in body, body
+        if question != "5×":
+            assert "Мой взгляд" in body and "https://avax.example.org/network" in body, body
         assert "980001.25" not in body and "fixture_" not in body
         return body
 
@@ -133,6 +143,15 @@ def outlook_cases(port):
         assert "AVAX-USDC" in scenario and "Шорт · 5×" in scenario and "0.4 AVAX" in scenario, scenario
         assert "24.75" in scenario and "0.09005 USDC" in scenario
         assert "25.75" in scenario and "0.31015 USDC" in scenario
+
+        pending = ask(87708, "Разбери AVAXUSDT, шорт, маржа 2 USDT, цель 1%, стоп 3%")
+        assert "Какое плечо" in pending, pending
+        fixture_live(available="7.91", price="20.00")
+        resumed = ask(87709, "5×")
+        assert "Цена 20" in resumed and "AVAX-USDC" in resumed and "Шорт · 5×" in resumed, resumed
+        assert "0.5 AVAX" in resumed and "Цель 19.8" in resumed and "Стоп 20.6" in resumed, resumed
+        assert sql("SELECT count(*) FROM model_usage m JOIN jobs j ON j.id=m.job_id WHERE j.update_id=87709") == "0"
+        assert sql("SELECT count(*) FROM prompts p JOIN jobs j ON j.id=p.job_id WHERE j.update_id=87708") == "0"
 
         # A model cannot add an execution tool or invent the owner's amounts.
         calls = fixture_live(**settings)["calls"]
@@ -211,6 +230,7 @@ def native_wallet_cases(port):
                    f"WHERE i.preview_id={ticket[0]} AND i.arguments->>'side'='{side}' "
                    f"AND i.arguments->>'contractId'='{contract}' AND i.state='filled' AND NOT i.live "
                    f"AND i.fee>0 AND p.state='active' AND {levels}") == "1"
+        close_fixture(port, topic, number+5, native=True, symbol="AVAX-USDC" if side == "short" else "ETH-USDC")
         send(port, number+3, "/forget", topic=topic)
         press(port, number+3, number+4, "Очистить память", topic=topic)
         native(reset_orders=True)
@@ -222,6 +242,7 @@ def native_wallet_cases(port):
         before = native(reset_orders=True)["executions"]
         send(port, 87800, "Подключи Wallet", topic)
         consent(87800, topic, "perps.trade")
+        set_limits(port, topic)
         # Obtain a good chart, then break just the quote or fee read on button press.
         rejected = ("stale", "stale_clock", "wrong_close", "wrong_market", "missing_fee", "bad_checks",
                     "unsafe_summary", "daily_limit", "unknown_funding")
@@ -254,6 +275,7 @@ def native_wallet_cases(port):
         native(reset_orders=True)
         send(port, 87900, "Подключи Wallet", topic)
         consent(87900, topic, "perps.trade")
+        set_limits(port, topic)
         click(port, signal(port, 87901, topic), 87902, "⚡ Следующий сигнал", topic)
         confirmed(topic, 87903, chart(87902), "↗️ Лонг ETH", "long", 2)
         assert sql("SELECT count(*) FROM outbox WHERE payload::text ~ 'fixture_(bearer|confirm|refresh)_'") == "0"
@@ -261,10 +283,120 @@ def native_wallet_cases(port):
         print("Wallet MCP: native minute marks, fees, protected short and long, replay and refusals ok", flush=True)
 
 
+def close_fixture(port, topic, number, native=False, symbol="AVAX-USDC"):
+    fixture_live(reset_orders=True, native_wallet=native)
+    assert send(port, number, "/walt positions", topic)
+    wait_for("SELECT count(*) FROM walt_intents i JOIN walt_protection p ON p.entry_id=i.job_id "
+             f"JOIN memory_spaces m ON m.id=i.space_id WHERE m.topic_id={topic} AND i.symbol='{symbol}' "
+             "AND p.state<>'closed'", "0", 12)
+
+
+def missing_receipt(port):
+    topic = 939
+    with worker(), worker("--fast"):
+        with executor("confirm", "fixture_callback"):
+            before = fixture_live(reset_orders=True)["executions"]
+            send(port, 93900, "Подключи Wallet", topic)
+            consent(93900, topic, "perps.trade")
+            set_limits(port, topic)
+            click(port, signal(port, 93901, topic), 93902, "↘️ Шорт AVAX", topic)
+            ticket = reply_for(93902)
+            fixture_live(lost_reply=True, ambiguous_fill=True)
+            click(port, ticket, 93903, "↘️ Шорт AVAX — $1.00", topic)
+            assert "неизвестен" in reply_for(93903)[1]["text"]
+            state = ("SELECT i.state||'/'||COALESCE(i.order_id,'-') FROM walt_intents i "
+                     f"WHERE i.preview_id={ticket[0]}")
+            assert sql(state) == "unknown/-"
+            send(port, 93904, "/forget", topic)
+            press(port, 93904, 93905, "Очистить память", topic)
+            assert sql(state) == "unknown/-"
+            for number, command in ((93917, "Подключи Wallet"), (93918, "/walt readonly")):
+                warning = send(port, number, command, topic)
+                assert "остановит контроль" in warning and "/walt disconnect confirm" in warning, warning
+                assert "/walt/consent" not in warning
+            assert "1.32 USDT" in send(port, 93919, "/walt account", topic)
+
+        with executor("readonly", "fixture_callback"):
+            send(port, 93906, "/walt readonly", topic)
+            consent(93906, topic, "perps.readonly")
+            sql(f"UPDATE walt_intents SET checked_at=now()-interval '10 seconds' WHERE preview_id={ticket[0]}")
+            wait_for(f"SELECT warned_unknown FROM walt_intents WHERE preview_id={ticket[0]}", "t", 10)
+            assert sql("SELECT count(*) FROM outbox x JOIN jobs j ON j.id=x.job_id "
+                       "JOIN updates u USING(bot_id,update_id) WHERE j.reason='walt_risk' AND u.topic_id=939 "
+                       "AND x.payload->>'text' LIKE '%неизвестен%'") == "1"
+            listing = send(port, 93907, "/walt reconcile", topic)
+            assert listing.count("/walt bind") == 2 and "unrelated" in listing, listing
+            assert sql(state) == "unknown/-"
+            review, _ = reply_for(93907)
+            first = f"/walt bind {review} 1"
+            assert "Нет действующего выбора" in send(port, 93908, first, topic+1)
+            fixture_live(hide_order=True)
+            assert "устарела" in send(port, 93909, first, topic)
+            assert sql(state) == "unknown/-"
+            fixture_live(ambiguous_fill=True)
+            listing = send(port, 93910, "/walt reconcile", topic)
+            review, _ = reply_for(93910)
+            assert "Нет действующего выбора" in send(port, 93911, first, topic)
+            selected = f"/walt bind {review} 1"
+            assert selected in listing and "исполнена" in send(port, 93912, selected, topic)
+            outcome = sql(state)
+            assert outcome.startswith("filled/") and "unrelated" not in outcome
+            assert "Нет действующего выбора" in send(port, 93913, selected, topic)
+            assert sql("SELECT count(*) FROM walt_intents i JOIN walt_protection g ON g.entry_id=i.job_id "
+                       f"WHERE i.preview_id={ticket[0]} AND g.state='active'") == "1"
+            assert fixture_live()["executions"] == before+1
+            close_fixture(port, topic, 93914)
+            send(port, 93915, "/forget", topic)
+            press(port, 93915, 93916, "Очистить память", topic)
+    print("Wallet MCP: lost receipt, explicit selection, stale or foreign choice, one submission ok", flush=True)
+
+
+def readonly(port):
+    topic = 937
+    with worker(), worker("--fast"), executor("readonly", "fixture_callback"):
+        before = fixture_live(reset_orders=True, reset_calls=True)["executions"]
+        prompt = send(port, 93700, "/walt signal BTCUSDT", topic)
+        assert "BTC-USDC" in prompt and "BTCUSDT-USDC" not in prompt
+        assert "Только чтение" in send(port, 93701, "/walt signal", topic)
+        press(port, 93701, 93702, "📊 Только чтение", topic)
+        consent(93702, topic, "perps.readonly")
+        fixture_live(delay_candles=True)
+        first = signal(port, 93703, topic)
+        fixture_live()
+        phases = sql("SELECT payload->>'text' FROM outbox WHERE kind='local.sendMessageDraft' "
+                     f"AND job_id={first[0]} AND payload->>'draft_id'=job_id::text AND delivery_after IS NULL "
+                     f"AND payload->>'message_thread_id'='{topic}' ORDER BY id")
+        assert phases.splitlines() == ["Получаю свечи из Wallet…", "Проверяю условия сигнала…"], phases
+        assert sql(f"SELECT delivery_attempts FROM outbox WHERE job_id={first[0]} "
+                   "AND payload->>'text'='Получаю свечи из Wallet…'") == "1"
+        body = first[1]["caption"]
+        assert "Только чтение" in body and "RSI" in body and "мин назад" in body, body
+        assert "Шорт AVAX" not in str(first[1]["reply_markup"])
+        click(port, first, 93704, "⚡ Следующий сигнал", topic)
+        second = chart(93704)
+        assert "ETH-USDC" in second[1]["caption"]
+        click(port, second, 93705, "⚡ Следующий сигнал", topic)
+        wait_for("SELECT state FROM jobs WHERE update_id=93705", "succeeded", 15)
+        scope = sql("SELECT memory_id FROM updates WHERE update_id=93703")
+        assert sql(f"SELECT count(*)=count(DISTINCT (period_end_ms,snapshot#>>'{{instrument,contract}}')) "
+                   f"FROM market_runs WHERE space_id={scope}") == "t"
+        assert "1.32 USDT" in send(port, 93706, "/walt account", topic)
+        assert "активных заявок" in send(port, 93707, "/walt orders", topic).lower()
+        assert sql(f"SELECT count(*) FROM walt_intents WHERE space_id={scope}") == "0"
+        after = fixture_live()
+        assert before == after["executions"] and not after["orders"]
+        assert not any(name.startswith(("perps_prepare", "perps_execute")) for name in after["calls"])
+        send(port, 93708, "/forget", topic)
+        press(port, 93708, 93709, "Очистить память", topic)
+    print("Wallet MCP: read-only signals, contract clarification, candle history and no trading calls ok", flush=True)
+
+
 def run(port):
     login_cases(port)
+    readonly(port)
     outlook_cases(port)
     native_wallet_cases(port)
+    missing_receipt(port)
     topic = 873
     assert ENV.get("ATLAS_TEST_ASSISTANT") == "1"
     with worker(), worker("--fast"), executor("confirm", "fixture_callback"):
@@ -272,6 +404,10 @@ def run(port):
         assert "подключить Wallet MCP" in send(port, 87300, "Дай сигнал", topic)
         press(port, 87300, 87301, "🔌 Подключить Wallet", topic)
         consent(87301, topic, "perps.trade")
+        unrestricted = signal(port, 87390, topic)
+        assert "/walt limits" in unrestricted[1]["caption"]
+        assert "Шорт AVAX" not in str(unrestricted[1]["reply_markup"])
+        set_limits(port, topic)
         initial = signal(port, 87302, topic)
         stages = sql(f"""SELECT payload#>>'{{rich_message,html}}' FROM outbox WHERE job_id={initial[0]}
             AND kind='local.sendRichMessageDraft' AND payload->>'draft_id'=job_id::text ORDER BY id""")
@@ -354,6 +490,7 @@ def run(port):
                    "AND p.state='active' AND p.target<i.price AND p.stop>i.price") == "1"
         assert fixture_live(**changed)["executions"] == before+1
         assert sql("SELECT count(*) FROM outbox WHERE payload::text ~ 'fixture_(bearer|confirm|refresh)_'") == "0"
+        close_fixture(port, topic, 87329)
         send(port, 87327, "/forget", topic=topic)
         press(port, 87327, 87328, "Очистить память", topic=topic)
         fixture(reset_orders=True)
@@ -368,6 +505,7 @@ def run(port):
         before = fixture_live(reset_orders=True)["executions"]
         send(port, 87600, "подключить wallet", topic)
         consent(87600, topic, "perps.trade")
+        set_limits(port, topic)
         assert "1.32 USDT" in send(port, 87601, "/walt account", topic)
         fixture_live(active_orders=True)
         active = send(port, 87612, "Покажи мои активные заявки", topic)
@@ -410,6 +548,7 @@ def run(port):
         stop, _ = reply_for(87609)
         assert "запрет на торговлю" in send(port, 87610, "Дай сигнал", topic)
         assert "Запрет снят" in send(port, 87611, f"/walt resume {stop}", topic)
+        close_fixture(port, topic, 87623, symbol="ETH-USDC")
         send(port, 87607, "/forget", topic=topic)
         press(port, 87607, 87608, "Очистить память", topic=topic)
         fixture(reset_orders=True)

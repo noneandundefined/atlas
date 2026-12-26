@@ -4,6 +4,16 @@
 
 #include <signal.h>
 
+enum market_route
+{
+    MARKET_UNHANDLED,
+    MARKET_WALLET_ONLY,
+    MARKET_SPOT
+};
+
+// Synchronous worker selection. The job is borrowed for this call.
+enum market_route market_route(const struct atlas_job* job, bool assistant);
+
 // Invoked synchronously. The renderer borrows the request until return and
 // transfers ownership of its reply to market_reply, or returns NULL on error.
 typedef json_t* (*market_renderer)(PGconn*, const struct atlas_config*, const struct atlas_job*,

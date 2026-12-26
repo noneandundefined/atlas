@@ -83,7 +83,12 @@ def run():
         analysis = ask(96012, "Что скажешь про LINKUSDT?")
         assert "Обзор Chainlink" in analysis and "https://" in analysis
         assert "подключи Wallet MCP" in analysis
-        assert "Подключить Wallet" in reply_for(96012)[1]["reply_markup"]["inline_keyboard"][0][0]["text"]
+        connection = reply_for(96012)[1]["reply_markup"]["inline_keyboard"]
+        assert [button["text"] for row in connection for button in row] == [
+            "📊 Только чтение", "🔌 Подключить Wallet"]
+        assert sql("SELECT string_agg(selection->>'op', ',' ORDER BY selection->>'op') "
+                   "FROM buttons b JOIN jobs j ON j.id=b.job_id "
+                   "WHERE j.update_id=96012 AND b.action='mcp_walt'") == "connect,readonly"
         assert sql("SELECT event ? 'market_outlook' FROM updates WHERE update_id=96012") == "f"
         assert sql("SELECT input_tokens=281 AND output_tokens=81 FROM model_usage JOIN jobs ON job_id=id "
                    "WHERE update_id=96012") == "t"

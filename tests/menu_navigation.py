@@ -113,6 +113,7 @@ def connected_menus(port):
     orders = edited(menu, click(port, menu, "📋 Активные заявки"))
     assert "активных заявок" in orders[2]["text"].lower()
     edited(orders, click(port, orders, "⬅️ Назад"))
+    assert "сохранены" in send(port, "/walt limits AVAX-USDC 20 1 4 100 2 0.01 60 50")[2]["text"]
     signal = send(port, "/walt signal AVAX")
     assert "caption" in signal[2]
     ticket = click(port, signal, "↘️ Шорт AVAX")

@@ -1,13 +1,48 @@
 """Execution assumptions, evidence history and paper events via the private webhook."""
 from decimal import Decimal
 import json
+from unittest.mock import patch
 
 from channel import state
-from integration import callback, message, post, reply_for, sql, wait_for, worker
+from integration import ENV, callback, message, post, reply_for, sql, wait_for, worker
 from office_tests import media
 from planning import identifier, press, scheduled, send, tick
 
 TOPIC = 82
+
+
+def assistant_market(port):
+    def say(number, text):
+        return send(port, number, text, topic=84)
+
+    assistant = dict(ATLAS_TEST_ASSISTANT="1", TELEGRAM_TRANSPORT="local")
+    with patch.dict(ENV, **assistant, ATLAS_MARKET_TRANSPORT="fixture", ENABLE_MARKET_DEMO="false"), worker():
+        say(2055, "/timezone UTC")
+        assert "Назови инструмент" in say(2040, "/backtest ETHUSDT 1h")
+
+    with patch.dict(ENV, **assistant, ATLAS_MARKET_TRANSPORT="fixture", ENABLE_MARKET_DEMO="true"), worker(), worker("--fast"):
+        assert "Назови инструмент" in say(2041, "/signal demo")
+        assert post(port, message(2042, text="/signal ETHUSDT 1h", message_thread_id=84)) == 200
+        card = media(2042)[1]
+        assert "ДЕМО" in card["caption"] and "Подготовить заявку" not in str(card)
+        assert "серия убытков" in say(2043, "/backtest LOSSUSDT 1h")
+        watch = identifier(say(2044, "/watch UPUSDT 1h"))
+        assert "Внесено 1000" in say(2045, "/paper fund 1000")
+        paper = identifier(say(2046, "/paper start ETHUSDT 1h 100"))
+
+    with patch.dict(ENV, **assistant, ATLAS_MARKET_TRANSPORT="wallet"), worker():
+        assert "Назови инструмент" in say(2047, "/paper start ETHUSDT 1h 100")
+        assert "остановлено" in say(2048, f"/paper stop {paper}")
+        assert "отключено" in say(2049, f"/unwatch {watch}")
+
+    # Check direct routing without requesting a single remote quote.
+    with patch.dict(ENV, **assistant, ATLAS_MARKET_TRANSPORT="direct", ENABLE_MARKET_DEMO="false"), worker(), worker("--fast"):
+        assert "Binance Spot" in say(2050, "/status")
+        assert "Пример" in say(2051, "/market ETHUSDT 3d")
+        assert "Назови инструмент" in say(2052, "/signal demo")
+        say(2053, "/forget")
+        press(port, 2053, 2054, "Очистить память", topic=84)
+    print("simulation: private assistant, explicit spot, virtual paper and watch, stop after opt-out ok", flush=True)
 
 
 def run(port):
@@ -127,3 +162,4 @@ def run(port):
         for table in ("paper_wallets", "paper_streams", "strategy_reports", "market_runs"):
             assert sql(f"SELECT count(*) FROM {table} WHERE space_id={scope}") == "0"
         print("simulation: all trades, losses, revisions, rejection, approved post, paper, restart and isolation ok", flush=True)
+    assistant_market(port)

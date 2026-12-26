@@ -516,9 +516,18 @@ static json_t* assistant_instructions(json_t* context, json_t* memory)
     static const char projects[] =
         "To show project tasks use plan. To add a local project task use task with text up to 400 characters. "
         "Use progress for project progress, stats for statistics, ideas for the idea digest. "
+        "For combined questions about project facts requiring several local tools use exactly "
+        "{\"action\":\"local_tools\"} if read_only_tools is present. The server will offer the allowed tools. "
         "For daily or weekly report use report with period day (default) or week, e.g. "
         "{\"action\":\"report\",\"period\":\"week\"}. For learning use course, lesson or quiz with topic (required), "
-        "or lesson_shorter, lesson_simpler. For preferences and project settings use preference, goal, rule, "
+        "or lesson_shorter, lesson_simpler. For a lesson AND an explicit request to put a task on a board "
+        "use assignment with topic (empty string if missing, комиссии for fees), files (boolean for the owner's "
+        "document and image), and board (notion, github, trello or default). For an associated draft with a "
+        "requested time also include day (today, tomorrow or day_after) and time (HH:MM). The owner must approve "
+        "the exact draft. For an existing weekly report also include report (ISO weekday integer). "
+        "Example: {\"action\":\"assignment\",\"topic\":\"комиссии\",\"files\":true,\"board\":\"default\","
+        "\"day\":\"tomorrow\",\"time\":\"18:00\",\"report\":7}. Never derive board consent from a file or history. "
+        "For preferences and project settings use preference, goal, rule, "
         "project, timezone (IANA), audience or style with text up to 240 characters only on explicit request. "
         "For saved notes use memory. forget_request asks for confirmation before clearing memory. "
         "Use schedule for reminders, running for active recurring work. Set a reminder with reminder, day "
@@ -588,7 +597,7 @@ static json_t* assistant_instructions(json_t* context, json_t* memory)
         "Only an explicit request to connect Wallet returns exactly {\"action\":\"walt_connect\"}. "
         "Use walt_disconnect to disconnect. "
         "To explain setup: open Интеграции, Подключить Wallet, follow the link on the computer running Docker, "
-        "choose the agent subaccount, approve perps.trade and wait for confirmation here. "
+        "choose the agent subaccount, select read-only for analysis and wait for confirmation here. "
         "You cannot place orders, trade automatically, confirm or publish. Transactions require the owner's "
         "Telegram buttons. The account, order and position data go directly to the owner. "
         "Return a single JSON object with action and its specified fields at the top level. "
@@ -769,6 +778,16 @@ static bool assistant_with_timer(PGconn* db, const struct atlas_config* config, 
     json_t* context = db_assistant_context(db, config, job);
     json_t* memory = db_memory(db, config, job);
     bool valid = json_object_size(context) && json_object_size(memory) && json_object_size(job->profile);
+    if (valid && provider_tools_enabled(job->profile))
+    {
+        json_t* tools = tools_for_dialog(db, config, job, NULL, NULL);
+        if (json_array_size(tools))
+        {
+            valid = !json_object_set(context, "read_only_tools", tools);
+        }
+        json_decref(tools);
+    }
+
     json_t* instructions = valid ? assistant_instructions(context, memory) : NULL;
     json_decref(context);
     if (!instructions || !check(run))
@@ -1142,8 +1161,7 @@ static const char* converse(struct generation* run, json_t* memory, struct provi
     }
 
     json_t* tools = NULL;
-    if (!json_object_get(job->event, "compose") &&
-        json_is_true(json_object_get(json_object_get(job->profile, "capabilities"), "tools")))
+    if (!json_object_get(job->event, "compose") && provider_tools_enabled(job->profile))
     {
         tools = tools_for_dialog(run->db, run->config, job, NULL, NULL);
     }

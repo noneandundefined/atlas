@@ -56,6 +56,7 @@ services:
         psql -Xq -v ON_ERROR_STOP=1 -f tests/outlook_numbers.sql
         python3 tests/feeds_test.py
         python3 tests/research_test.py
+        python3 tests/comparisons_test.py
         python3 tests/layouts_test.py
         make -s test-transport test-sdk sanitize
         ATLAS_TEST_BIN=build-asan python3 tests/integration.py

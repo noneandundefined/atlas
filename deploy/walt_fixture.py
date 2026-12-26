@@ -275,11 +275,11 @@ def auto_close(position, units):
 
 def records():
     for order_id, (summary, status) in orders.items():
-        if status == "pending" and options.get("settle"):
-            status = "filled"
+        if status in ("pending", "partially_filled") and options.get("settle"):
+            status = "partially_filled" if options.get("settle") == "partial" else "filled"
             orders[order_id] = (summary, status)
         contract = summary["contractId"]
-        order = dict(status=status, order_id=order_id, contract_id=contract)
+        order = dict(status=status, order_id=order_id, contract_id=contract, side=summary["side"], category="open")
         position = None
         if status in ("filled", "partially_filled"):
             fee = Decimal("0.0005")
@@ -307,6 +307,8 @@ def records():
             if "autoClose" in summary:
                 order["position"] = dict(id=order.pop("position_id"))
         yield order, position
+        if position and options.get("ambiguous_fill"):
+            yield dict(order, order_id="unrelated", position_id="p-unrelated"), dict(position, id="p-unrelated")
 
 
 def order_page(args):
@@ -509,6 +511,8 @@ def rpc(server, data):
         if not sessions[session][2]:
             return server.reply({}, 400)
         result = output(name, params["arguments"], scope)
+        if name == "perps_candles" and options.get("delay_candles"):
+            time.sleep(1)
         if name == "perps_execute_operation":
             if options.get("delay_reply"):
                 time.sleep(3)

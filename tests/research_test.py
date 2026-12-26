@@ -44,6 +44,13 @@ def finish(state, **kwargs):
     return web.decide(state, decision)["result"]
 
 
+def bulletin(statement, background=True):
+    state = watch()
+    state.update(background=background, page=0)
+    state["items"][0]["body"] = statement
+    return web.ask(state)
+
+
 class ResearchTest(unittest.TestCase):
     def test_outlook_combines_asset_news_and_background(self):
         state = web.start(dict(now=NOW, start=dict(action="web_search", query="Avalanche AVAX",
@@ -117,6 +124,67 @@ class ResearchTest(unittest.TestCase):
         state = watch()
         state["items"][2]["title"] = "Bonds rise on the policy news! — Agency"
         self.assertNotIn("text", finish(state))
+        state = watch()
+        for row in state["items"][1:]:
+            row["body"] = "Regulator announced the decision at an extraordinary meeting. Bonds rose on the news."
+        self.assertNotIn("text", finish(state))
+
+    def test_numeric_claims(self):
+        source = "Регулятор сохранил ставку 10%."
+        valid = finish(bulletin(source), text=source)
+        self.assertIn(source, valid["text"])
+        self.assertIn(source, valid["sources"][0]["fragments"])
+        for claim in ("Банк повысил ставку до 99%.", "Регулятор сохранил ставку 1%.",
+                      "Регулятор повысил ставку 10%.", "Регулятор снизил ставку.",
+                      "Регулятор сохранил ставку 10%. Вкладчики получат 10%."):
+            self.assertNotIn("text", finish(bulletin(source), text=claim))
+        state = bulletin(source)
+        state["items"][1]["body"] = "Объём выпуска составил 99% от плана."
+        self.assertNotIn("text", finish(state, text="Банк повысил ставку до 99%."))
+
+    def test_sign_currency_date_and_cutoffs(self):
+        for source, claim in (
+                ("Изменение индекса −2%.", "Изменение индекса +2%."),
+                ("Прибыль составила 10 USD.", "Прибыль составила 10 EUR."),
+                ("Убыток составил 10 ₽.", "Убыток составил 10 $."),
+                ("Ставка 10% на 2020-12-01.", "Ставка 10% на 2020-12-01."),
+                ("Ставка 10% на 01.12.2020.", "Ставка 10% на 01.12.2020."),
+                ("Ставка 10% на 1 декабря 2020 года.", "Ставка 10% на 1 декабря 2020 года."),
+                ("Утверждение ошибочно, что ставка 10%.", "Ставка 10%."),
+                ("x"*300+". Ставка 10%.", "Ставка 10%.")):
+            self.assertNotIn("text", finish(bulletin(source), text=claim), claim)
+        valid = "Изменение индекса −2,35% на 02.02.2026."
+        self.assertIn(valid, finish(bulletin(valid), text=valid)["text"])
+
+    def test_interactive_numeric_fallback(self):
+        source = "Регулятор сохранил ставку 10%."
+        claim = "Банк повысил ставку до 99%."
+        for mode in ("answer", "post", "photo_post"):
+            state = bulletin(source, background=False)
+            state["mode"] = mode
+            result = web.decide(state, dict(action="finish", text=claim, sources=[1]))
+            self.assertFalse(result.get("retry_summary"))
+            intent = result["result"]["intent"]
+            self.assertEqual(intent["action"], "answer")
+            self.assertNotIn("99%", intent["text"])
+            self.assertIn("10%", intent["text"])
+            self.assertIn("official.org", intent["text"])
+
+    def test_disagreeing_reports(self):
+        first = "Регулятор сохранил ставку 10%."
+        for second in ("Регулятор сохранил ставку 15%.", "Регулятор повысил ставку до 10%."):
+            state = bulletin(first)
+            state["items"][2]["body"] = second
+            self.assertNotIn("text", finish(state, text=first))
+            state = bulletin(first, background=False)
+            state["items"][2]["body"] = second
+            result = web.decide(state, dict(action="finish", text=first, sources=[1, 3]))
+            answer = result["result"]["intent"]["text"]
+            self.assertIn("расходятся", answer)
+            self.assertIn(first, answer)
+            self.assertIn(second, answer)
+            self.assertIn("official.org", answer)
+            self.assertIn("journal.com", answer)
 
     def test_event_selection(self):
         state = watch()

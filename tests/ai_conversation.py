@@ -1,5 +1,5 @@
 """Model-selected private requests using only the isolated gateway and HTTP fixture."""
-from integration import ENV, message, post, reply_for, sql, worker
+from integration import ENV, callback, message, post, reply_for, sql, worker
 from office_tests import media
 from planning import press
 
@@ -54,6 +54,9 @@ def run(port):
         assert sql("SELECT assistant_followup AND input_tokens>123 FROM model_usage m JOIN jobs j ON j.id=m.job_id "
                    "WHERE update_id=88513") == "t"
         assert "Черновик" in ask(88514, "Придумай пост в тг канал", "draft")
+        assert sql("SELECT count(*) FROM dialogue_posts d JOIN jobs j ON j.id=d.job_id "
+                   "JOIN buttons b ON b.job_id=d.job_id WHERE j.update_id=88514 AND NOT d.has_image "
+                   "AND b.action='post_dialogue' AND b.expires_at>now()+interval '10 seconds'") == "1"
         draft = ask(88515, "Сделай пост короче", "draft")
         assert "Что изменит моё решение?" in draft
         assert "Перешли" in ask(88516, "Как подключить канал?", "channel_connect")
@@ -125,12 +128,25 @@ def run(port):
         job, image = media(88541)
         assert all(value in image["caption"] for value in ("Привет!", "https://www.cbr.ru/", "https://fincult.info/"))
         assert sql(f"SELECT assistant_followup AND input_tokens=123 AND output_tokens=42 FROM model_usage WHERE job_id={job}") == "t"
-        assert sql(f"SELECT count(*) FROM post_versions WHERE id={job}") == "0"
+        assert sql(f"SELECT has_image AND version_root IS NULL FROM dialogue_posts WHERE job_id={job}") == "t"
+        assert "В редакцию" in str(image["reply_markup"])
         assert "Привет!" in ask(88542, "Покажи черновик", "recall_draft")
         fallback = ask(88543, "Пост с недоступной картинкой", "photo_post")
         assert "Привет!" in fallback and "https://fincult.info/" in fallback and "не получил" in fallback.lower()
         submit(88544, "Нарисуй обложку")
-        media(88544)
+        original, original_view = media(88544)
+        edit = next(row[0]["callback_data"] for row in original_view["reply_markup"]["inline_keyboard"]
+                    if row[0]["text"] == "Изменить")
+        assert post(port, callback(88548, edit, original, 986)) == 200
+        assert "этого изображения" in reply_for(88548)[1]["text"]
+        assert sql("SELECT event->>'edit_original' FROM updates WHERE update_id=88548") == str(original)
+        submit(88549, "Нарисуй обложку")
+        media(88549)
+        # A stale image button cannot silently change the target of an edit.
+        first_edit = next(row[0]["callback_data"] for row in image["reply_markup"]["inline_keyboard"]
+                          if row[0]["text"] == "Изменить")
+        assert post(port, callback(88550, first_edit, job, 986)) == 200
+        assert sql("SELECT count(*) FROM updates WHERE update_id=88550") == "0"
         submit(88545, "Обнови цвет обложки")
         media(88545)
         assert "Ответ модели оборвался" in ask(88546, "Оборванный ответ")
@@ -139,4 +155,21 @@ def run(port):
         assert sql("""SELECT assistant_command('{"action":"photo_post","text":"x","prompt":"y","publish":true}') IS NULL""") == "t"
         assert sql("""SELECT assistant_command('{"action":"draw","prompt":"x","url":"https://example.org"}') IS NULL""") == "t"
         print("Private AI: post, photo, links, private recall, failure with text, standalone image and edit ok", flush=True)
+        for number, phrase in enumerate(("Объясни risk-reward на примере", "Реинвестирование?"), 88560):
+            assert ask(number, phrase, "answer")
+        levels = ask(88562, "Сделай урок про TP/SL", "lesson")
+        assert "104 − 100 = 4 ₽" in levels and "100 − 98 = 2 ₽" in levels
+        assert sql("""SELECT assistant_command('{"action":"lesson","topic":"TP/SL"}')""") == "/study TP/SL"
+        assert sql("""SELECT assistant_command('{"action":"lesson","topic":"TP /walt halt"}') IS NULL""") == "t"
+        assert "Проверил план и материалы" in ask(88563, "Сверь задачи и материалы", "local_tools")
+        assert sql("SELECT count(*) FROM dialog_steps s JOIN jobs j ON s.job_id=j.id WHERE update_id=88563") == "2"
+        assert "следующим сообщением" in ask(88564, "Уточни второй шаг", "local_tools")
+    with worker(), worker("--fast"):
+        assert "оба результата" in ask(88565, "часть 1")
+        assert sql("SELECT string_agg(ordinal::text,',' ORDER BY ordinal) FROM dialog_steps s "
+                   "JOIN dialog_runs r USING(job_id) JOIN jobs j ON j.id=r.root_id WHERE j.update_id=88564") == "1,2"
+        ask(88566, "/start")
+        assert sql("SELECT count(*) FROM buttons b JOIN jobs j ON j.id=b.job_id "
+                   "WHERE update_id=88566 AND action='shortcut'") == "4"
+        assert "Проверить источники" in press(port, 88566, 88567, "📋 План", topic=986)
     print("Private AI: scoped owner, verified service facts, orders, reports, courses, drafts and local tasks ok")

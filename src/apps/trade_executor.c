@@ -29,6 +29,7 @@ struct executor
     const char* ceiling;
     json_int_t space;
     json_int_t generation;
+    bool monitor_only;
     time_t renewed;
     time_t deadline;
 };
@@ -86,6 +87,24 @@ static json_t* query(struct executor* e, const char* sql, const json_t* data)
 
     PQclear(result);
     return value;
+}
+
+// Only report the current phase. Telegram credentials stay with the worker.
+static void signal_stage(void* context, bool checking)
+{
+    struct executor* e = context;
+    if (json_is_true(json_object_get(e->job.event, "background")) || !alive(e))
+    {
+        return;
+    }
+
+    json_t* input = json_pack("{s:I,s:I,s:b}", "job", (json_int_t)e->job.id,
+                              "attempt", (json_int_t)e->job.attempt, "checking", checking);
+    if (input)
+    {
+        json_decref(query(e, "SELECT walt_signal_stage($1,$2,$3)", input));
+        json_decref(input);
+    }
 }
 
 static json_t* failure(struct walt_client* c)
@@ -165,11 +184,12 @@ static void complete_login(struct executor* e)
     }
 }
 
-static bool observe(struct executor* e, const char* symbol, json_t* snapshot)
+static bool observe(struct executor* e, const char* symbol, json_t* snapshot, bool background)
 {
     json_t* params = json_pack("{s:I,s:I,s:s,s:O}", "space", e->space, "generation", e->generation,
                                "symbol", symbol, "snapshot", snapshot ? snapshot : json_null());
-    json_t* result = params ? query(e, "SELECT walt_observe($1,$2,$3)", params) : NULL;
+    const char* sql = background ? "SELECT walt_monitor($1,$2,$3)" : "SELECT walt_observe($1,$2,$3)";
+    json_t* result = params ? query(e, sql, params) : NULL;
     json_decref(params);
 
     bool ok = json_is_true(json_object_get(result, "ok"));
@@ -177,7 +197,7 @@ static bool observe(struct executor* e, const char* symbol, json_t* snapshot)
     return ok;
 }
 
-// Poll only positions already linked to this grant. A poll does
+// Poll orders and positions already linked to this grant. A poll does
 // not own a Telegram job, and never holds a database lock during a read.
 static void monitor(struct executor* e)
 {
@@ -196,7 +216,7 @@ static void monitor(struct executor* e)
     {
         e->deadline = monotonic() + 10;
         json_t* snapshot = walt_read(c, symbol);
-        if (!observe(e, symbol, snapshot))
+        if (!observe(e, symbol, snapshot, true))
         {
             fputs("{\"service\":\"trade-executor\",\"event\":\"protection_check_failed\"}\n", stderr);
         }
@@ -546,6 +566,8 @@ static const char* wallet_read_issue(json_t* snapshot)
     return NULL;
 }
 
+static bool heartbeat(struct executor* e);
+
 static json_t* process(struct executor* e)
 {
     json_t* plan = e->job.event;
@@ -563,7 +585,11 @@ static json_t* process(struct executor* e)
     }
     if (e->space == space && e->generation != generation)
     {
-        walt_clear(c, false);
+        // A request can arrive before the first heartbeat after /forget.
+        if (!heartbeat(e) || (c->authorized && e->generation != generation))
+        {
+            return json_pack("{s:s}", "error", "scope");
+        }
     }
     if (c->client_id && e->space != space)
     {
@@ -587,6 +613,7 @@ static json_t* process(struct executor* e)
         walt_clear(c, true);
         e->space = space;
         e->generation = generation;
+        e->monitor_only = false;
         json_t* message = walt_connect(c, trade);
         if (message)
         {
@@ -638,12 +665,12 @@ static json_t* process(struct executor* e)
         json_t* result = walt_orders(c, string(plan, "symbol"));
         return result ? result : failure(c);
     }
-    if (!strcmp(op, "preview") && (!c->trading || !c->allow_trading))
+    if (!strcmp(op, "preview") && (e->monitor_only || !c->trading || !c->allow_trading))
     {
         return json_pack("{s:s}", "error", "trade_denied");
     }
     json_t* snapshot = walt_read(c, string(plan, "symbol"));
-    if (!observe(e, string(plan, "symbol"), snapshot))
+    if (!observe(e, string(plan, "symbol"), snapshot, false))
     {
         json_decref(snapshot);
         return failure(c);
@@ -674,7 +701,7 @@ static json_t* process(struct executor* e)
         return data ? data : failure(c);
     }
 
-    return json_pack("{s:o,s:b}", "snapshot", snapshot, "trade", c->trading);
+    return json_pack("{s:o,s:b}", "snapshot", snapshot, "trade", c->trading && !e->monitor_only);
 }
 
 static bool handle(struct executor* e)
@@ -723,6 +750,7 @@ static bool configure(struct executor* e)
     }
     e->client.context = e;
     e->client.alive = alive;
+    e->client.signal_stage = signal_stage;
     e->config.lease_seconds = "12";
     e->config.button_ttl = "180";
     e->config.queue_limit = getenv("JOB_QUEUE_LIMIT");
@@ -780,9 +808,10 @@ static bool heartbeat(struct executor* e)
                           e->config.queue_limit, e->ceiling, space, generation, preview,
                           e->client.fixture ? "fixture" : "direct", e->client.authorized ? "true" : "false",
                           autonomous ? "true" : "false"};
-    const char* sql = "SELECT walt_pulse($1,$2,$3,$4,$5,$6,$8,$9,$10),"
+    const char* sql = "SELECT walt_pulse($1,$2,$3,$4,$5,generation,$8,$9,$10),"
                       "EXISTS (SELECT FROM walt_previews WHERE job_id=$7 AND space_id=$5 "
-                      "AND state='waiting_approval' AND expires_at>clock_timestamp())";
+                      "AND state='waiting_approval' AND expires_at>clock_timestamp()),generation "
+                      "FROM walt_session_generation($1,$2,$5,$6,$9) AS session(generation)";
     PGresult* r = PQexecParams(e->db, sql, 10, NULL, args, NULL, NULL, 0);
     bool ok = r && PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1;
     if (ok && strcmp(PQgetvalue(r, 0, 1), "t"))
@@ -796,6 +825,18 @@ static bool heartbeat(struct executor* e)
         walt_clear(&e->client, false);
         e->space = 0;
         e->generation = 0;
+    }
+    else if (ok && e->space)
+    {
+        int64_t current;
+        ok = atlas_positive_id(PQgetvalue(r, 0, 2), &current);
+        if (ok && e->generation != current)
+        {
+            // A surviving grant can service existing obligations only. An
+            // account read cannot restore trading after the chat was erased.
+            e->monitor_only = true;
+            e->generation = current;
+        }
     }
     PQclear(r);
     return ok;

@@ -92,6 +92,20 @@ def assistant_fixture(text, history, system):
         "покажи статус": "status", "что ты помнишь?": "memory",
     }
     key = text.casefold()
+    if key in ("сверь задачи и материалы", "уточни второй шаг"):
+        assert facts.get("read_only_tools")
+        return dict(action="local_tools")
+    if "после моего одобрения" in key and "комисси" in key and "задачу" in key:
+        assert '"action":"assignment"' in system
+        return dict(action="assignment", topic="комиссии", files=True,
+                    board="notion" if "notion" in key else "default", day="tomorrow", time="18:00", report=7)
+    if key.startswith("для отчёта в пятницу"):
+        return dict(action="assignment", topic="Облигации", files=False, board="notion",
+                    day="day_after", time="11:15", report=5)
+    if key in ("сделай урок и заведи по нему карточку в notion", "не создавай задачу в notion"):
+        return dict(action="assignment", topic="", files=False, board="notion")
+    if key == "сделай урок про tp/sl":
+        return dict(action="lesson", topic="TP/SL")
     if text in research_fixture.INTENTS:
         return research_fixture.INTENTS[text]
     if key == "кто ты и кто я?":
@@ -130,9 +144,12 @@ def assistant_fixture(text, history, system):
         "что скажешь про avaxusdt?": dict(market, outlook=dict(pair="AVAXUSDT")),
         "разбери avaxusdt, шорт, маржа 2 usdt, плечо 5x, цель 1%, стоп 3%, срок 8 дней":
             dict(market, outlook=scenario),
+        "разбери avaxusdt, шорт, маржа 2 usdt, цель 1%, стоп 3%":
+            dict(market, outlook=dict(pair="AVAXUSDT", margin="2", side="short", target_pct="1", stop_pct="3")),
         "как оцениваешь avaxusdt?": dict(market, outlook=dict(pair="AVAXUSDT", op="perps_execute_operation")),
         "твоё мнение про avaxusdt?": dict(market, outlook=scenario),
         "предлагай посты каждый день в 09:00": dict(action="daily_posts", time="09:00"),
+        "поставь его на завтра в 09:00": dict(action="schedule_post", time="09:00"),
         "дай сигнал avax": dict(action="walt_signal", symbol="AVAX"),
         "дай сигнал по avax": dict(action="walt_signal", symbol="AVAX"),
         "получи активные заявки avax": dict(action="walt_orders", symbol="AVAX-USDC"),
@@ -615,6 +632,13 @@ class Emulator(BaseHTTPRequestHandler):
                 review = "**Пауза перед покупкой**\nЗапишите, почему выбрали инструмент. Что изменит решение?"
             else:
                 review = "**Личный план**\nСначала определите цель. Как выглядит ваш план?"
+        if isinstance(system, str) and system.startswith("EDITORIAL_NOTE_V1."):
+            data = json.loads(text)
+            assert model == "demo-openai" and not body.get("tools")
+            assert set(data) == {"mode", "fact", "title", "language", "style", "audience"}
+            assert data["fact"] and data["title"] and data["mode"] in ("translate", "explain")
+            reply = data["fact"] if data["mode"] == "translate" else "Я бы сначала посмотрел, что входит в выборку."
+            review = json.dumps({"body": reply}, ensure_ascii=False)
         if isinstance(system, str) and system.startswith(("LESSON_V1.", "POST_V1.")):
             expected = [{"role": "system", "content": system}] if self.path.endswith("/chat/completions") else []
             assert history == expected and not body.get("tools")

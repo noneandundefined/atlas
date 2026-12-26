@@ -1,6 +1,8 @@
 #include "core/config.h"
 #include "integrations/telegram.h"
 #include "integrations/mcp_access.h"
+#include "modules/setup/setup.h"
+#include "providers/local.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -59,8 +61,9 @@ static void configuration(void)
     assert(setenv("ATLAS_OFFICE_CONFIG", "/run/office.json", 1) == 0);
     assert(atlas_config_load(&config));
     assert(setenv("PUBLISH_MODE", "auto", 1) == 0);
-    assert(!atlas_config_load(&config));
+    assert(atlas_config_load(&config));
     assert(unsetenv("ATLAS_CHANNEL_BINDING") == 0);
+    assert(!atlas_config_load(&config));
     assert(setenv("TELEGRAM_TRANSPORT", "fixture", 1) == 0);
     assert(setenv("CHANNEL_ID", "-10012345", 1) == 0);
     assert(atlas_config_load(&config));
@@ -181,6 +184,62 @@ static void mcp_addresses(void)
     assert(mcp_address("http://emulator:8090/mcp"));
 }
 
+static void assistant_input(void)
+{
+    assert(setenv("TELEGRAM_TRANSPORT", "direct", 1) == 0);
+    json_t* context = json_pack("{s:b,s:b}", "profile", 1, "active", 1);
+    const char* phrases[] = {"Объясни risk-reward на примере", "Реинвестирование?"};
+    const char* secrets[] = {"Ключ: sk-test-never-save-this", "sk-proj-12345678", "12345678901234567890123456789012"};
+
+    for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); i++)
+    {
+        json_t* event = json_pack("{s:s,s:s}", "kind", "text", "text", phrases[i]);
+        assert(setup_filter_input(event, context));
+        assert(!strcmp(json_string_value(json_object_get(event, "kind")), "assistant"));
+        assert(!strcmp(json_string_value(json_object_get(event, "text")), phrases[i]));
+        json_decref(event);
+    }
+
+    for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
+    {
+        json_t* event = json_pack("{s:s,s:s}", "kind", "text", "text", secrets[i]);
+        assert(setup_filter_input(event, context));
+        assert(!json_object_get(event, "text") && json_is_true(json_object_get(event, "input_skipped")));
+        json_decref(event);
+    }
+
+    json_decref(context);
+    context = json_pack("{s:b,s:b,s:s,s:i,s:s}", "profile", 1, "active", 1,
+                        "action", "learn_zone", "id", 101, "prefix", "пояс ");
+    json_t* zone = json_pack("{s:s,s:s}", "kind", "text", "text", "пояс Asia/Yekaterinburg");
+    assert(setup_filter_input(zone, context));
+    assert(!strcmp(json_string_value(json_object_get(zone, "kind")), "text"));
+    assert(!strcmp(json_string_value(json_object_get(zone, "text")), "Asia/Yekaterinburg"));
+    assert(json_integer_value(json_object_get(zone, "prompt_id")) == 101);
+    json_decref(zone);
+    json_decref(context);
+    assert(setenv("TELEGRAM_TRANSPORT", "local", 1) == 0);
+}
+
+static void assistant_tools(void)
+{
+    assert(setenv("ATLAS_PROVIDER_TRANSPORT", "direct", 1) == 0);
+    assert(setenv("ATLAS_TOOKEN_IMPORT", "true", 1) == 0);
+    json_t* profile = json_pack("{s:s,s:s,s:s,s:s,s:s,s:s,s:{s:b}}",
+                                "base_url", "https://tooken.club/v1", "protocol", "chat_completions",
+                                "auth", "bearer", "method", "chat/completions", "models_method", "models",
+                                "model", "fixture", "capabilities", "tools", 1);
+    assert(profile && setenv("ATLAS_TELEGRAM_TOOL_MODEL", "other", 1) == 0);
+    assert(!provider_tools_enabled(profile));
+    assert(setenv("ATLAS_TELEGRAM_TOOL_MODEL", "fixture", 1) == 0);
+    assert(provider_tools_enabled(profile));
+    assert(unsetenv("ATLAS_TELEGRAM_TOOL_MODEL") == 0);
+    assert(!provider_tools_enabled(profile));
+    json_decref(profile);
+    assert(unsetenv("ATLAS_TOOKEN_IMPORT") == 0);
+    assert(unsetenv("ATLAS_PROVIDER_TRANSPORT") == 0);
+}
+
 int main(void)
 {
     identifiers();
@@ -188,6 +247,8 @@ int main(void)
     updates();
     forwarded_channel();
     mcp_addresses();
+    assistant_input();
+    assistant_tools();
     puts("unit: ok");
     return 0;
 }

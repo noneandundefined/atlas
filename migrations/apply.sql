@@ -66,3 +66,11 @@
 \ir 066_market_outlook.sql
 \ir 067_wallet_reference_price.sql
 \ir 068_wallet_market_orders.sql
+\ir 069_walt_monitor.sql
+\ir 070_dialogue_posts.sql
+\ir 071_lesson_workflows.sql
+\ir 072_bound_auto.sql
+\ir 073_wallet_clarification.sql
+\ir 074_wallet_access.sql
+\ir 075_editorial_notes.sql
+\ir 076_assistant_actions.sql

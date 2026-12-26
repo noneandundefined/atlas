@@ -5,11 +5,11 @@ import subprocess
 import uuid
 
 
-def check(release=False):
+def check(release=False, output=Path("artifacts/handoff")):
     project = "atlas-handoff-"+uuid.uuid4().hex[:12]
     command = ["docker", "compose", "--env-file", "/dev/null", "-p", project, "-f", "tests/compose.yaml"]
     env = dict(os.environ, ATLAS_TEST_TAG="release" if release else "local", COMPOSE_PROFILES="")
-    output = Path("artifacts/handoff").resolve()
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
 
     def run(*args):
@@ -25,7 +25,7 @@ def check(release=False):
                 f"make -s migrate >/dev/null && python3 -u tests/{suite}.py")
         finally:
             run("down")
-    print("handoff: ok · artifacts/handoff/README.md", flush=True)
+    print(f"handoff: ok · {output / 'README.md'}", flush=True)
 
 
 if __name__ == "__main__":

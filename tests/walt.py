@@ -311,6 +311,7 @@ def run(port):
     recovery(port)
     execution(port)
     protection(port)
+    delayed(port)
 
 
 def recovery(port):
@@ -471,7 +472,10 @@ def execution(port):
             assert "заявка принята" in choose(41)
             count += 1
             fixture(settle=True)
-            assert "исполнена" in say(43, "reconcile")
+            wait_for("SELECT i.state||'/'||g.state FROM walt_intents i "
+                     "JOIN walt_protection g ON g.entry_id=i.job_id JOIN jobs j ON j.id=i.job_id "
+                     "WHERE j.update_id=3242", "filled/active", 12)
+            assert "исполнена" in say(43, "journal")
             assert fixture(reset_orders=True)["executions"] == count
 
             say(44)
@@ -533,9 +537,11 @@ def execution(port):
             wait_for("SELECT state FROM jobs WHERE update_id=3252", "succeeded", 15)
             assert "неизвестен" in reply_for(3252)[1]["text"]
             assert "perps.readonly" in say(54, "connect")
-            assert "исполнена" in say(55, "reconcile")
+            wait_for(f"SELECT state FROM walt_intents WHERE preview_id={current}", "filled", 12)
+            assert "исполнена" in say(55, "journal")
             assert "Нет заявок" in say(56, "reconcile")
             assert fixture(reset_orders=True)["executions"] == count
+            say(79, "positions")
             assert sql("SELECT count(*) FROM external_operations WHERE operation='fixture.walt.execute' "
                        "AND state IN ('unknown','accepted')") == "0"
             for table in ("updates", "outbox", "walt_previews", "buttons", "walt_intents", "external_operations"):
@@ -554,7 +560,7 @@ def protection(port):
         return press(port, 3400+n, 3401+n, label, topic=TOPIC)
 
     alerts = ("SELECT count(*) FROM outbox o JOIN jobs j ON j.id=o.job_id "
-              "WHERE j.reason='walt_risk' AND o.kind='local.sendMessage'")
+              "WHERE j.reason='walt_risk' AND o.kind='local.sendMessage' AND o.payload->>'text' LIKE '%защита BTC%'")
     state = "SELECT state FROM walt_protection ORDER BY entry_id DESC LIMIT 1"
     protect = "protect BTC-USDC 104000 98500"
     with worker(), worker("--fast"):
@@ -579,7 +585,8 @@ def protection(port):
             wait_for(alerts, "1", 10)
             assert sql(state) == "unsafe"
             notice = json.loads(sql("SELECT payload FROM outbox o JOIN jobs j ON j.id=o.job_id "
-                                    "WHERE j.reason='walt_risk' AND o.kind='local.sendMessage'"))
+                                    "WHERE j.reason='walt_risk' AND o.kind='local.sendMessage' "
+                                    "AND o.payload->>'text' LIKE '%защита BTC%'"))
             assert notice["chat_id"] == OWNER and notice["message_thread_id"] == TOPIC
             assert all(s in notice["text"] for s in ("SL — отсутствует", "запрещены", "/walt protect BTC-USDC"))
             assert "Проверь защиту" in say(9, PREVIEW)
@@ -633,3 +640,58 @@ def protection(port):
             assert sql("SELECT count(*) FROM walt_protection") == "0"
             print("walt: E10 protection, scoped urgent notice, expiry, cancellation, volume, repair and read-only restart ok",
                   flush=True)
+
+
+def delayed(port):
+    topic = 938
+
+    def say(n, text):
+        return send(port, 93800+n, "/walt "+text, topic=topic)
+
+    def erase(n):
+        assert "контроль защиты" in send(port, 93800+n, "/forget", topic=topic)
+        press(port, 93800+n, 93801+n, "Очистить память", topic=topic)
+
+    state = ("SELECT i.state||'/'||COALESCE(g.state,'-') FROM walt_intents i "
+             "LEFT JOIN walt_protection g ON g.entry_id=i.job_id JOIN jobs j ON i.job_id=j.id "
+             "WHERE j.update_id=93806")
+    notices = ("SELECT count(*) FROM outbox o JOIN jobs j ON o.job_id=j.id JOIN updates u USING(bot_id,update_id) "
+               "WHERE u.topic_id=938 AND j.reason='walt_risk' AND o.kind='local.sendMessage' ")
+    with worker(), worker("--fast"):
+        before = fixture(reset_orders=True)["executions"]
+        with executor("confirm"):
+            say(1, "connect")
+            say(2, POLICY)
+            say(3, "connect trade")
+            say(4, "mode confirm")
+            say(5, PREVIEW)
+            fixture(outcome="pending")
+            assert "заявка принята" in press(port, 93805, 93806, "Подтвердить демо", topic=topic)
+            assert sql(state) == "accepted/-"
+            assert "/walt disconnect confirm" in say(18, "mode readonly")
+            assert "Текущее подключение сохранено" in say(19, "connect")
+            erase(7)
+            assert sql(state) == "accepted/-"
+            fixture(settle="partial", missing_leg="stop_loss")
+            wait_for(state, "partially_filled/unsafe", 12)
+            wait_for(notices+"AND o.payload->>'text' LIKE '%SL — отсутствует%'", "1")
+            assert sql(f"SELECT walt_blocked({BOT},{OWNER})") == "t"
+            say(16, "account")
+            assert "Нужны лимиты" in say(17, "mode confirm")
+            assert "остановит контроль" in say(9, "disconnect")
+            erase(10)
+            assert sql(state) == "partially_filled/unsafe"
+
+        with executor("readonly"):
+            wait_for(notices+"AND o.payload->>'text' LIKE '%сверка приостановлена%'", "1")
+            assert sql(f"SELECT walt_blocked({BOT},{OWNER})") == "t"
+            fixture(settle=True)
+            assert "perps.readonly" in say(12, "connect")
+            wait_for(state, "filled/active", 12)
+            assert sql(f"SELECT walt_blocked({BOT},{OWNER})") == "f"
+            assert fixture(reset_orders=True)["executions"] == before+1
+            say(13, "positions")
+            assert sql(state) == "filled/closed"
+            erase(14)
+            assert sql(state) == ""
+    print("walt: delayed partial fill, missing SL after chat reset, restart, final fill and one execution ok", flush=True)

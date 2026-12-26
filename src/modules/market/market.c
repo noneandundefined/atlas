@@ -9,6 +9,87 @@
 #include <string.h>
 #include <time.h>
 
+enum price_source
+{
+    SOURCE_OFF,
+    SOURCE_FIXTURE,
+    SOURCE_DIRECT
+};
+
+static enum price_source price_source(void)
+{
+    const char* mode = getenv("ATLAS_MARKET_TRANSPORT");
+    if (mode && !strcmp(mode, "direct"))
+    {
+        return SOURCE_DIRECT;
+    }
+
+    const char* transport = getenv("TELEGRAM_TRANSPORT");
+    const char* enabled = getenv("ENABLE_MARKET_DEMO");
+    if ((mode && strcmp(mode, "fixture")) || (enabled && strcmp(enabled, "true")) ||
+        (transport && !strcmp(transport, "direct")))
+    {
+        return SOURCE_OFF;
+    }
+
+    // A test assistant must opt in to fixtures separately from the emulator.
+    const char* test = getenv("ATLAS_TEST_ASSISTANT");
+    if (test && !strcmp(test, "1") && (!mode || !enabled || !transport || strcmp(transport, "local")))
+    {
+        return SOURCE_OFF;
+    }
+
+    return SOURCE_FIXTURE;
+}
+
+static bool spot_command(const char* text)
+{
+    const char* commands[] = {"/market", "/signal", "/watch", "/unwatch", "/size", "/backtest", "/paper",
+                              "/results", "/trades", "/capital", "/portfolio", "/positions", "/position", "/close", "/history", "/journal", NULL};
+    size_t length = strcspn(text, " ");
+    for (size_t i = 0; commands[i]; i++)
+    {
+        if (length == strlen(commands[i]) && !strncmp(text, commands[i], length))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool stop_command(const char* text)
+{
+    return !strncmp(text, "/unwatch ", 9) || !strncmp(text, "/paper stop ", 12);
+}
+
+enum market_route market_route(const struct atlas_job* job, bool assistant)
+{
+    const char* kind = json_text(job->event, "kind");
+    const char* text = json_text(job->event, "text");
+    bool typed = !*job->action && !strcmp(kind, "text");
+    if (!strncmp(job->action, "sample_", 7) || (typed && !strcmp(text, "/signal demo")))
+    {
+        return assistant ? MARKET_WALLET_ONLY : MARKET_UNHANDLED;
+    }
+
+    bool scheduled = !strcmp(kind, "scan") || !strcmp(kind, "paper");
+    bool button = !strcmp(job->action, "signal_card") || !strcmp(job->action, "market_view") || !strcmp(job->action, "market");
+    bool shortcut = !assistant && typed && (!strcmp(text, "Проверить рынок") || !strcmp(text, "Дай сигнал"));
+    if (!scheduled && !button && !shortcut && !(typed && spot_command(text)))
+    {
+        return MARKET_UNHANDLED;
+    }
+
+    // Existing subscriptions can still be stopped after public quotes are disabled.
+    if (assistant && price_source() == SOURCE_OFF && !scheduled && !(typed && stop_command(text)))
+    {
+        return MARKET_WALLET_ONLY;
+    }
+
+    return json_object_size(job->profile) ? MARKET_SPOT : MARKET_UNHANDLED;
+}
+
 struct market_request
 {
     PGconn* db;
@@ -408,13 +489,9 @@ cleanup:
 json_t* market_reply(PGconn* db, const struct atlas_config* config, const struct atlas_job* job,
                      const volatile sig_atomic_t* stopping, market_renderer render)
 {
-    const char* enabled = getenv("ENABLE_MARKET_DEMO");
-    const char* mode = getenv("ATLAS_MARKET_TRANSPORT");
-    bool demo = !mode || !strcmp(mode, "fixture");
-    const char* transport = getenv("TELEGRAM_TRANSPORT");
+    enum price_source source = price_source();
     const char* text = json_text(job->event, "text");
-    bool disabled = (enabled && strcmp(enabled, "true")) || (!demo && strcmp(mode, "direct")) ||
-                    (demo && transport && !strcmp(transport, "direct"));
+    bool disabled = source == SOURCE_OFF;
     if (disabled && !strcmp(json_text(job->event, "kind"), "scan"))
     {
         return json_pack("{s:s,s:{s:s}}", "text", "Источник котировок отключён. Сигнал не рассчитан. Проверь /watch.",
@@ -424,7 +501,7 @@ json_t* market_reply(PGconn* db, const struct atlas_config* config, const struct
     {
         return json_pack("{s:{s:s}}", "signal_request", "op", "local");
     }
-    if (disabled && strcmp(text, "/watch") && strncmp(text, "/unwatch ", 9) && strncmp(text, "/paper stop ", 12))
+    if (disabled && strcmp(text, "/watch") && !stop_command(text))
     {
         return json_pack("{s:s}", "text", "Раздел рынка отключён.");
     }
@@ -435,7 +512,7 @@ json_t* market_reply(PGconn* db, const struct atlas_config* config, const struct
         return NULL;
     }
 
-    struct market_request ctx = {db, config, job, stopping, now.tv_sec + 30, -1, demo, 0};
+    struct market_request ctx = {db, config, job, stopping, now.tv_sec + 30, -1, source == SOURCE_FIXTURE, 0};
     if (strcmp(job->action, "market_view") && strcmp(text, "/market") && strncmp(text, "/market ", 8))
     {
         json_t* plan = db_signal(db, config, job);

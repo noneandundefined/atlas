@@ -162,7 +162,9 @@ def check_home(reply):
 
 
 def wizard(port):
-    with worker(), worker("--fast"):
+    from unittest.mock import patch
+
+    with patch.dict(ENV, ATLAS_TEST_ASSISTANT="1"), worker(), worker("--fast"):
         pick(port, 11, 40, "Выбрать ключ")
         pick(port, 40, 41, "Демонстрационный ключ")
         pick(port, 41, 42, "demo-openai")
@@ -170,6 +172,8 @@ def wizard(port):
         activated = reply_for(43)[1]
         assert "локальный эмулятор" in activated["text"]
         check_home(activated)
+        assert sql("SELECT count(*) FROM buttons b JOIN jobs j ON j.id=b.job_id "
+                   "WHERE j.update_id=43 AND action='shortcut'") == "0"
         assert post(port, callback(44, token, msg)) == 200
         assert sql("SELECT revision FROM chat_profiles") == "1"
         assert sql("SELECT count(*) FROM updates WHERE update_id=44") == "0"

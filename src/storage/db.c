@@ -37,7 +37,7 @@ bool db_ready(void)
         return false;
     }
 
-    PGresult* result = PQexec(db, "SELECT 1 FROM atlas_migrations HAVING max(version)=68 AND count(*)=68 AND min(version)=1");
+    PGresult* result = PQexec(db, "SELECT 1 FROM atlas_migrations HAVING max(version)=76 AND count(*)=76 AND min(version)=1");
     bool ready = one_row(result);
 
     PQclear(result);
@@ -213,21 +213,23 @@ bool db_finish_status(PGconn* db, const struct atlas_config* config, const struc
     const char* enabled = getenv("ENABLE_MARKET_DEMO");
     const char* mode = getenv("ATLAS_MARKET_TRANSPORT");
     const char* source = "отключён";
-    if (!enabled || !strcmp(enabled, "true"))
+    bool direct = mode && !strcmp(mode, "direct");
+    if (direct)
     {
-        if (!mode || !strcmp(mode, "fixture"))
-        {
-            source = "демо · синтетические данные";
-        }
-        else if (!strcmp(mode, "direct"))
-        {
-            source = "Binance Spot · публичные данные";
-        }
+        source = "Binance Spot · публичные данные";
+    }
+    else if ((!enabled || !strcmp(enabled, "true")) && (!mode || !strcmp(mode, "fixture")))
+    {
+        source = "демо · синтетические данные";
     }
     const char* transport = getenv("TELEGRAM_TRANSPORT");
     const char* test = getenv("ATLAS_TEST_ASSISTANT");
     bool personal = (transport && !strcmp(transport, "direct")) || (test && !strcmp(test, "1"));
-    const char* args[] = {personal ? "Wallet MCP · Walt" : source};
+    if (personal)
+    {
+        source = direct ? "Wallet MCP · Walt и Binance Spot · публичные данные" : "Wallet MCP · Walt";
+    }
+    const char* args[] = {source};
     const char* sql = personal ? "SELECT finish_private_status($1,$2,$3,$4,$5)"
                                : "SELECT finish_status($1,$2,$3,$4,$5)";
     PGresult* result = query(db, config, sql, job, args, 1);
@@ -548,6 +550,9 @@ bool db_deliver(PGconn* db, const struct atlas_config* config, bool fast)
                       "FROM outbox o JOIN jobs j ON j.id=o.job_id "
                       "JOIN updates u USING (bot_id,update_id) WHERE j.bot_id=$1 AND u.owner_id=$2 "
                       "AND (o.kind=$3 OR ($3='local.sendMessage' AND o.kind IN ('local.sendPhoto','local.sendDocument')) "
+                      "OR ($3='local.sendMessage' AND o.kind='local.sendMessageDraft' AND j.state='running' "
+                      "AND j.lease_until>now() AND j.draft_id=j.id AND EXISTS (SELECT FROM walt_requests r "
+                      "WHERE r.job_id=j.id AND r.attempt=j.attempt AND r.started AND r.proposal->>'op'='signal')) "
                       "OR (o.kind='local.sendMessage' AND j.reason='status' AND u.event->>'text'='/status') "
                       "OR (o.kind='local.sendMessage' AND j.reason='walt_risk' AND u.event->>'kind'='walt_risk') "
                       "OR (o.kind='local.sendMessage' AND u.event->>'kind' IN ('walt_connected','walt_login_failed')) "
@@ -559,7 +564,8 @@ bool db_deliver(PGconn* db, const struct atlas_config* config, bool fast)
                       "ORDER BY o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED), "
                       "reserved AS (UPDATE external_operations op SET state='unknown' FROM next, outbox x "
                       "WHERE $4::boolean AND x.id=next.id AND op.job_id=x.job_id AND op.operation=x.kind) "
-                      "UPDATE outbox o SET delivery_after=CASE WHEN NOT $4 THEN now()+interval '20 seconds' END,"
+                      "UPDATE outbox o SET delivery_after=CASE WHEN NOT $4 AND o.kind<>'local.sendMessageDraft' "
+                      "THEN now()+interval '20 seconds' END,"
                       "delivery_attempts=delivery_attempts+1 FROM next WHERE o.id=next.id "
                       "RETURNING o.id,o.job_id,o.payload,o.kind,"
                       "(SELECT filename FROM materials WHERE job_id=o.job_id AND expires_at>now()),"
@@ -581,6 +587,20 @@ bool db_deliver(PGconn* db, const struct atlas_config* config, bool fast)
 
     json_t* body = json_loads(PQgetvalue(rows, 0, 2), 0, NULL);
     const char* method = PQgetvalue(rows, 0, 3);
+    if (!strcmp(method, "local.sendMessageDraft"))
+    {
+        // A transient update may be skipped. Never retry after its phase ends.
+        if (body)
+        {
+            struct http_request draft = {.url = "http://emulator:8090/sendMessageDraft", .body = body};
+            struct http_response status = bot_api_call("sendMessageDraft", &draft);
+            json_decref(status.body);
+            json_decref(body);
+        }
+        PQclear(rows);
+        return true;
+    }
+
     // Keep Telegram's preview crawler away from single-use consent links.
     const char* text = json_string_value(json_object_get(body, "text"));
     if (remote && !strcmp(method, "local.sendMessage") && text && strstr(text, "code_challenge=") &&
@@ -764,6 +784,11 @@ json_t* db_assistant_context(PGconn* db, const struct atlas_config* config, cons
 
 json_t* db_assistant_decide(PGconn* db, const struct atlas_config* config, const struct atlas_job* job, json_t* request)
 {
+    if (json_object_set_new(request, "button_ttl", json_string(config->button_ttl)))
+    {
+        return NULL;
+    }
+
     return job_step(db, config, job, request, "SELECT assistant_decide($1,$2,$3,$4,$5)");
 }
 

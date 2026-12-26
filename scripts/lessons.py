@@ -128,7 +128,7 @@ def quiz_line(question, i):
 def sources(v):
     en = v["language"] == "en"
     lines = [] if "reading" in v else ["Source · Worked example" if en else "Источник · Учебный расчёт Atlas"]
-    if "generated_topic" in v:
+    if "generated_topic" in v and not v.get("local_example"):
         lines = ["AI draft · Check the facts" if en else "Черновик ИИ · проверь факты"]
     if "excerpt" in v:
         item = v["excerpt"]

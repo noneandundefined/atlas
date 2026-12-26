@@ -26,6 +26,8 @@ struct walt_client
     bool incompatible;
     bool lost_session;
     bool (*alive)(void*);
+    // Optional executor callback. False before fetching candles, true before analysis.
+    void (*signal_stage)(void* context, bool checking);
     void* context;
     const char* endpoint;
     const char* issuer;

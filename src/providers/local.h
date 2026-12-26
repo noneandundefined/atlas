@@ -7,6 +7,8 @@ const char* provider_recovery(const char* code);
 json_t* local_catalog(void);
 const char* json_text(const json_t* object, const char* field);
 bool provider_address(const char* url);
+// Synchronously rechecks the model-specific tool grant on a borrowed profile.
+bool provider_tools_enabled(const json_t* profile);
 json_t* provider_keys(const json_t* profile);
 json_t* provider_models(const json_t* profile);
 // On success the candidate receives capabilities for this exact model.

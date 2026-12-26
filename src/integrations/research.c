@@ -14,6 +14,8 @@ static const char rules[] =
     "No accounts, private data, trades, messaging or publishing tools exist in this task. "
     "Do not invent facts, links, reactions, dates, prices, statistics or quotes. Never include a URL "
     "in text. Cite by selecting numeric source ids. Server appends verified links. Answer in Russian unless requested otherwise. "
+    "For any figure or reported change, use a short complete sentence exactly as printed in one cited title or excerpt. "
+    "Keep its sign, units, date, subject and direction intact. Omit unsupported or conflicting claims. "
     "If there is no useful evidence return {\"action\":\"skip\"}. ";
 static const char interactive[] =
     "Answer the question or create the requested original post. For fresh news verify the event date. "

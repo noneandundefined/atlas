@@ -88,89 +88,91 @@ static json_t* walt_request(bool personal)
     return json_pack("{s:b,s:b,s:b}", "walt_request", 1, "private_walt", personal, "wallet_ui", 1);
 }
 
-static bool process(PGconn* db, const struct atlas_config* config, const struct atlas_job* job, bool fast)
+static bool process_wallet_chart(PGconn* db, const struct atlas_config* config, const struct atlas_job* job, json_t* chart)
 {
-    const char* kind = json_string_value(json_object_get(job->event, "kind"));
+    int64_t next_draft = 0;
+    if (!strcmp(json_text(job->event, "assistant_action"), "walt_signal") &&
+        !dialog_stage(db, config, job, &stopping, &next_draft, "Строю график и отмечаю уровни…"))
+    {
+        return false;
+    }
+    json_t* reply = materials_render(db, config, job, &stopping, chart);
+    if (!reply)
+    {
+        reply = json_object();
+    }
 
-    if (!kind || !db_renew(db, config, job))
+    bool ok = reply && !json_object_set_new(reply, "wallet_rendered", json_true()) &&
+              db_finish(db, config, job, reply);
+    json_decref(reply);
+    return ok;
+}
+
+static bool process_wallet(PGconn* db, const struct atlas_config* config, const struct atlas_job* job,
+                           bool personal, const char* text)
+{
+    bool menu = (personal && text && (!strcmp(text, "/walt") || !strcmp(text, "/walt help") || !strcmp(text, "/walt mode"))) ||
+                (!strcmp(job->action, "mcp_walt") && !strcmp(json_text(job->selection, "op"), "menu"));
+    json_t* request = menu ? mcp_walt_menu(db, config, job) : walt_request(personal);
+    bool submitted = request && db_finish(db, config, job, request);
+    json_decref(request);
+    return submitted;
+}
+
+static json_t* reminder_reply(const struct atlas_job* job)
+{
+    const char* message = json_string_value(json_object_get(job->event, "reminder"));
+    const char* priority = json_string_value(json_object_get(job->event, "priority"));
+    const char* label = "Напоминание";
+    if (priority && !strcmp(priority, "risk"))
+    {
+        label = "Риск";
+    }
+    else if (priority && !strcmp(priority, "failure"))
+    {
+        label = "Сбой";
+    }
+    else if (priority && !strcmp(priority, "high"))
+    {
+        label = "Важное напоминание";
+    }
+
+    json_t* reply = message ? json_pack("{s:o}", "text", json_sprintf("%s\n%s", label, message))
+                            : json_pack("{s:s}", "text", "Напоминание удалено.");
+    if (json_is_integer(json_object_get(job->event, "space")) &&
+        json_object_set_new(reply, "personal_notice", json_true()))
+    {
+        json_decref(reply);
+        return NULL;
+    }
+
+    return reply;
+}
+
+static bool complete_reply(PGconn* db, const struct atlas_config* config, const struct atlas_job* job, json_t* reply)
+{
+    if (!reply)
     {
         return false;
     }
 
-    json_t* chart = json_object_get(job->event, "wallet_chart");
-    if (json_is_object(chart))
+    bool completed;
+    if (json_is_true(json_object_get(reply, "wait_for_key")))
     {
-        int64_t next_draft = 0;
-        if (!strcmp(json_text(job->event, "assistant_action"), "walt_signal") &&
-            !dialog_stage(db, config, job, &stopping, &next_draft, "Строю график и отмечаю уровни…"))
-        {
-            return false;
-        }
-        json_t* reply = materials_render(db, config, job, &stopping, chart);
-        if (!reply)
-        {
-            reply = json_object();
-        }
-
-        bool ok = reply && !json_object_set_new(reply, "wallet_rendered", json_true()) &&
-                  db_finish(db, config, job, reply);
-        json_decref(reply);
-        return ok;
+        completed = db_pause_for_key(db, config, job,
+                                     "Ключ недоступен. Отмени задание через /cancel и выбери ключ в /providers.");
+    }
+    else
+    {
+        completed = db_finish(db, config, job, reply);
     }
 
-    if (!strcmp(kind, "market_news_scan"))
-    {
-        return research_monitor(db, config, job, &stopping);
-    }
+    json_decref(reply);
+    return completed;
+}
 
-    if (!strcmp(kind, "assistant"))
-    {
-        json_t* next = NULL;
-        bool ok = dialog_assistant(db, config, job, &stopping, &next);
-        if (ok && next)
-        {
-            // The database has pinned this command and its original profile.
-            // Reuse normal handlers and permission checks, never parse model prose.
-            struct atlas_job routed = *job;
-            routed.event = json_object_get(next, "event");
-            routed.task_profiles = json_object_get(next, "task_profiles");
-            const char* type = json_string_value(json_object_get(routed.event, "kind"));
-            ok = type && !strcmp(type, "text") && process(db, config, &routed, fast);
-        }
-        json_decref(next);
-        return ok;
-    }
-
-    if (!strcmp(kind, "channel_info"))
-    {
-        if (fast)
-        {
-            return db_defer(db, config, job);
-        }
-
-        json_t* reply = editorial_reply(db, config, job, &stopping, materials_render);
-        bool ok = reply && db_finish(db, config, job, reply);
-        json_decref(reply);
-        return ok;
-    }
-
-    const char* receipt = json_string_value(json_object_get(job->event, "tooken_key"));
-    if (receipt)
-    {
-        return finish_tooken(db, config, job, receipt);
-    }
-
-    const char* event = json_string_value(json_object_get(job->event, "initiative_event"));
-    if (!strcmp(kind, "digest") && event && !strcmp(event, "review"))
-    {
-        if (fast)
-        {
-            return db_defer(db, config, job);
-        }
-
-        return initiative_review(db, config, job, &stopping);
-    }
-
+static bool process_command(PGconn* db, const struct atlas_config* config, const struct atlas_job* job, bool fast, const char* kind)
+{
     const char* text = json_string_value(json_object_get(job->event, "text"));
     const char* schedules[] = {"/timezone", "/schedule", "/daily", "/remind", "/onmarket", "/run", "/unschedule",
                                "/alerts", "/quiet", "/urgent", "/priority", "/snooze", "/goalremind", "/digest", NULL};
@@ -192,12 +194,7 @@ static bool process(PGconn* db, const struct atlas_config* config, const struct 
             return db_defer(db, config, job);
         }
 
-        bool menu = (personal && typed && (!strcmp(text, "/walt") || !strcmp(text, "/walt help") || !strcmp(text, "/walt mode"))) ||
-                    (!strcmp(job->action, "mcp_walt") && !strcmp(json_text(job->selection, "op"), "menu"));
-        json_t* request = menu ? mcp_walt_menu(db, config, job) : walt_request(personal);
-        bool submitted = request && db_finish(db, config, job, request);
-        json_decref(request);
-        return submitted;
+        return process_wallet(db, config, job, personal, typed ? text : NULL);
     }
 
     if (!strncmp(job->action, "mcp_", 4) || json_object_get(job->event, "mcp_key"))
@@ -234,28 +231,24 @@ static bool process(PGconn* db, const struct atlas_config* config, const struct 
     const char* controls[] = {"/actions", NULL};
     bool actions = !strcmp(job->action, "actions_switch") ||
                    (typed && json_object_size(job->profile) && command_in(text, controls));
-    const char* quotes[] = {"/market", "/signal", "/watch", "/unwatch", "/size", "/backtest", "/paper",
-                            "/results", "/trades", "/capital", "/portfolio", "/positions", "/position", "/close", "/history", "/journal", NULL};
-    bool spot = !strcmp(kind, "scan") || !strcmp(kind, "paper") || !strcmp(job->action, "signal_card") ||
-                !strcmp(job->action, "market_view") || !strcmp(job->action, "market") ||
-                (typed && command_in(text, quotes));
-    if (setup_assistant_enabled() && (spot || !strncmp(job->action, "sample_", 7)))
+    enum market_route route = market_route(job, setup_assistant_enabled());
+    if (route == MARKET_WALLET_ONLY)
     {
         json_t* reply = json_pack("{s:s}", "text",
-                                  "Этот режим больше недоступен. Назови инструмент, например «Дай сигнал по AVAX». "
+                                  "Назови инструмент, например «Дай сигнал по AVAX». "
                                   "Проверю рынок через Wallet.");
         bool ok = reply && db_finish(db, config, job, reply);
         json_decref(reply);
         return ok;
     }
 
-    bool market = json_object_size(job->profile) && !setup_assistant_enabled() &&
-                  ((spot && !(typed && !strcmp(text, "/signal demo"))) ||
-                   (typed && (!strcmp(text, "Проверить рынок") || !strcmp(text, "Дай сигнал"))));
+    bool market = route == MARKET_SPOT;
     bool lesson = learning_handles(job);
     bool material = materials_handles(job);
     bool memory = !material && json_object_size(job->profile) && memory_handles(job->action, text ? text : "");
-    if (fast && !memory && (publication || running || market || lesson || office || material || setup_needs_model(job->action) || tools_handles(job)))
+    bool deferred = publication || running || market || lesson || office || material ||
+                    !strcmp(job->action, "shortcut") || setup_needs_model(job->action) || tools_handles(job);
+    if (fast && !memory && deferred)
     {
         return db_defer(db, config, job);
     }
@@ -300,30 +293,7 @@ static bool process(PGconn* db, const struct atlas_config* config, const struct 
     }
     else if (!strcmp(kind, "reminder"))
     {
-        const char* message = json_string_value(json_object_get(job->event, "reminder"));
-        const char* priority = json_string_value(json_object_get(job->event, "priority"));
-        const char* label = "Напоминание";
-        if (priority && !strcmp(priority, "risk"))
-        {
-            label = "Риск";
-        }
-        else if (priority && !strcmp(priority, "failure"))
-        {
-            label = "Сбой";
-        }
-        else if (priority && !strcmp(priority, "high"))
-        {
-            label = "Важное напоминание";
-        }
-
-        reply = message ? json_pack("{s:o}", "text", json_sprintf("%s\n%s", label, message))
-                        : json_pack("{s:s}", "text", "Напоминание удалено.");
-        if (json_is_integer(json_object_get(job->event, "space")) &&
-            json_object_set_new(reply, "personal_notice", json_true()))
-        {
-            json_decref(reply);
-            return false;
-        }
+        reply = reminder_reply(job);
     }
     else if (typed && command_in(text, schedules))
     {
@@ -382,24 +352,79 @@ static bool process(PGconn* db, const struct atlas_config* config, const struct 
         }
     }
 
-    if (!reply)
+    return complete_reply(db, config, job, reply);
+}
+
+static bool process(PGconn* db, const struct atlas_config* config, const struct atlas_job* job, bool fast)
+{
+    const char* kind = json_string_value(json_object_get(job->event, "kind"));
+
+    if (!kind || !db_renew(db, config, job))
     {
         return false;
     }
 
-    bool completed;
-    if (json_is_true(json_object_get(reply, "wait_for_key")))
+    json_t* chart = json_object_get(job->event, "wallet_chart");
+    if (json_is_object(chart))
     {
-        completed = db_pause_for_key(db, config, job,
-                                     "Ключ недоступен. Отмени задание через /cancel и выбери ключ в /providers.");
-    }
-    else
-    {
-        completed = db_finish(db, config, job, reply);
+        return process_wallet_chart(db, config, job, chart);
     }
 
-    json_decref(reply);
-    return completed;
+    if (!strcmp(kind, "market_news_scan"))
+    {
+        return research_monitor(db, config, job, &stopping);
+    }
+
+    if (!strcmp(kind, "assistant"))
+    {
+        json_t* next = NULL;
+        bool ok = dialog_assistant(db, config, job, &stopping, &next);
+        if (ok && next)
+        {
+            // The database has pinned this command and its original profile.
+            // Reuse normal handlers and permission checks, never parse model prose.
+            struct atlas_job routed = *job;
+            routed.event = json_object_get(next, "event");
+            routed.task_profiles = json_object_get(next, "task_profiles");
+            const char* type = json_string_value(json_object_get(routed.event, "kind"));
+            ok = type && !strcmp(type, "text") && db_renew(db, config, &routed) &&
+                 process_command(db, config, &routed, fast, type);
+        }
+        json_decref(next);
+        return ok;
+    }
+
+    if (!strcmp(kind, "channel_info"))
+    {
+        if (fast)
+        {
+            return db_defer(db, config, job);
+        }
+
+        json_t* reply = editorial_reply(db, config, job, &stopping, materials_render);
+        bool ok = reply && db_finish(db, config, job, reply);
+        json_decref(reply);
+        return ok;
+    }
+
+    const char* receipt = json_string_value(json_object_get(job->event, "tooken_key"));
+    if (receipt)
+    {
+        return finish_tooken(db, config, job, receipt);
+    }
+
+    const char* event = json_string_value(json_object_get(job->event, "initiative_event"));
+    if (!strcmp(kind, "digest") && event && !strcmp(event, "review"))
+    {
+        if (fast)
+        {
+            return db_defer(db, config, job);
+        }
+
+        return initiative_review(db, config, job, &stopping);
+    }
+
+    return process_command(db, config, job, fast, kind);
 }
 
 int main(int argc, char** argv)

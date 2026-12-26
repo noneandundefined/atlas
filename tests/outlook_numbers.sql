@@ -32,6 +32,23 @@ BEGIN
         pair||'{"margin":"1.3","leverage":"5"}';
     ASSERT outlook_terms('LINKUSDT 5',pair||'{"margin":"5","leverage":"5"}')=pair;
     ASSERT outlook_terms('LINKUSDT шорт 1 x5, 1%, 3%, 60 за 8 дней',params)=params;
+    ASSERT outlook_terms('LINKUSDT шорт маржа 5 USDT, плечо 1×, цель 1%, стоп 3%, 60 за 8 дней',params)=pair;
+    ASSERT outlook_terms('LINKUSDT шорт маржа 1 USDT, плечо 5×, цель 3%, стоп 1%, 60 за 8 дней',params)=pair;
+    ASSERT outlook_terms('LINKUSDT лонг 1 x5, 1%, 3%, 60 за 8 дней',params)=pair;
+    ASSERT outlook_terms('LINKUSDT шорт маржа 1 USDT, плечо 5×, цель 1%, стоп 3%, 60 за 8 дней',params)=params;
+    ASSERT wallet_outlook_answer('leverage','5×')='{"leverage":"5"}';
+    ASSERT wallet_outlook_answer('leverage','x5')='{"leverage":"5"}';
+    ASSERT wallet_outlook_answer('leverage','плечо 5х')='{"leverage":"5"}';
+    ASSERT wallet_outlook_answer('leverage','5%') IS NULL;
+    ASSERT wallet_outlook_answer('leverage','5 USDT') IS NULL;
+    ASSERT wallet_outlook_answer('leverage','5× /walt connect') IS NULL;
+    ASSERT wallet_outlook_answer('leverage','5.2×') IS NULL;
+    ASSERT wallet_outlook_answer('side','Шорт')='{"side":"short"}';
+    ASSERT wallet_outlook_answer('margin','2,50 USDT')='{"margin":"2.5"}';
+    ASSERT wallet_outlook_answer('stop_pct','1,25%')='{"stop_pct":"1.25"}';
+    ASSERT wallet_outlook_answer('target_pct','1×') IS NULL;
+    ASSERT wallet_outlook_answer('stop_pct','0%') IS NULL;
+    ASSERT wallet_outlook_answer('op','execute') IS NULL;
 
     body := wallet_outlook(snap,symbol,pair,NULL);
     ASSERT body LIKE '%LINK-USDC · Wallet MCP%' AND body LIKE '%доступно 1.32 USDT%',body;
@@ -118,6 +135,68 @@ BEGIN
     ]') LOOP
         ASSERT wallet_outlook(snap,symbol,params||malformed,NULL) LIKE '%Не могу сверить параметры%';
     END LOOP;
+END $$;
+
+DO $$
+DECLARE
+    b bigint := 9877001;
+    o bigint := 9877002;
+    profile uuid;
+    scope bigint;
+    parent bigint;
+    data jsonb;
+    body text;
+    reply jsonb := '{"kind":"assistant","topic_id":3,"update_id":4,"text":"5×"}';
+    terms jsonb := '{"pair":"LINKUSDT","side":"short","margin":"2","stop_pct":"3"}';
+    snapshot jsonb := '{"snapshot":{"contract":{"contract_id":"test","contract_name":"LINK-USDC",
+        "step_size":"0.001","tick_size":"0.01","taker_fee_rate":"0.0005","max_leverage":"20"},
+        "rate":{"rate":"40"},"positions":[],"accounts":[],"orders":[]}}';
+BEGIN
+    IF current_database()<>'atlas_test' OR current_user<>'atlas_test' THEN
+        RAISE EXCEPTION 'fixture database required';
+    END IF;
+    INSERT INTO owners VALUES(b,o,o);
+    INSERT INTO provider_profiles(bot_id,owner_id,settings)
+      VALUES(b,o,'{"name":"test","model":"test","base_url":"https://example.org","protocol":"responses","secret_ref":"fixture"}')
+      RETURNING id INTO profile;
+    INSERT INTO provider_routes VALUES(b,o,'chat',profile);
+    PERFORM sync_chat_profile(b,o);
+    PERFORM enqueue(b,o,'{"kind":"text","topic_id":3,"update_id":1,"text":"/walt positions"}',100);
+    SELECT memory_id INTO STRICT scope FROM updates WHERE bot_id=b AND update_id=1;
+    UPDATE jobs SET state='succeeded' WHERE bot_id=b AND update_id=1 RETURNING id INTO parent;
+    UPDATE topics SET current_menu=parent WHERE bot_id=b AND topic_id=3;
+    INSERT INTO external_operations VALUES(parent,'local.sendMessage','100','simulated');
+    INSERT INTO walt_settings(space_id,mode) VALUES(scope,'readonly');
+    UPDATE updates SET event=event||jsonb_build_object('market_outlook',
+        jsonb_build_object('terms',terms,'symbol','LINK-USDC')) WHERE bot_id=b AND update_id=1;
+    body := walt_summary(scope,parent,'{"op":"positions","outlook":true,"symbol":"LINK-USDC","generation":1}',
+                         snapshot,true);
+    ASSERT body LIKE '%Какое плечо%5×%',body;
+    ASSERT (SELECT selection=jsonb_build_object('field','leverage','terms',terms,'symbol','LINK-USDC')
+            FROM prompts WHERE job_id=parent);
+    UPDATE updates SET event=event-'text' WHERE bot_id=b AND update_id=1;
+    ASSERT enqueue(b,o,reply||'{"topic_id":5,"update_id":2}',100);
+    ASSERT enqueue(b,o,reply||'{"reply_to":99,"update_id":3}',100);
+    ASSERT NOT EXISTS (SELECT FROM updates WHERE bot_id=b AND event ? 'market_outlook');
+    ASSERT enqueue(b,o,reply||'{"text":"5%","update_id":7}',100);
+    ASSERT (SELECT wallet_dispatch(u,0,0,false)->>'text' LIKE '%плечо%' FROM updates u WHERE bot_id=b AND update_id=7);
+    ASSERT NOT EXISTS (SELECT FROM walt_requests WHERE space_id=scope);
+    ASSERT enqueue(b,o,reply,100);
+    ASSERT NOT enqueue(b,o,reply,100);
+    SELECT event INTO data FROM updates WHERE bot_id=b AND update_id=4;
+    ASSERT data->>'text'='/walt positions' AND data->>'kind'='text' AND data->>'assistant_action'='walt_positions';
+    ASSERT data#>'{market_outlook,terms}'=terms||'{"leverage":"5"}';
+    ASSERT data#>>'{market_outlook,symbol}'='LINK-USDC' AND NOT data ? 'prompt_id';
+    ASSERT NOT EXISTS (SELECT FROM prompts WHERE job_id=parent);
+    ASSERT enqueue(b,o,reply||'{"update_id":5}',100);
+    ASSERT NOT (SELECT event ? 'market_outlook' FROM updates WHERE bot_id=b AND update_id=5);
+
+    INSERT INTO prompts(job_id,action,selection,expires_at) VALUES(parent,'wallet_outlook',
+        jsonb_build_object('field','leverage','terms',terms,'symbol','LINK-USDC'),now()-interval '1 second');
+    ASSERT enqueue(b,o,reply||'{"update_id":6}',100);
+    ASSERT NOT (SELECT event ? 'market_outlook' FROM updates WHERE bot_id=b AND update_id=6);
+    UPDATE memory_spaces SET generation=generation+1 WHERE id=scope;
+    ASSERT NOT EXISTS (SELECT FROM prompts WHERE job_id=parent);
 END $$;
 ROLLBACK;
 \echo 'Wallet outlook: lot, fees, gross movement, net goal, position, limits and invalid input ok'

@@ -356,8 +356,10 @@ json_t* walt_select_signal(struct walt_client* c, const json_t* plan, json_t* co
     }
 
     const char* requested = text(plan, "symbol");
-    const char* exclude = text(plan, "exclude");
+    const json_t* seen = json_object_get(plan, "seen");
     int scanned = 0;
+    bool fetching = false;
+    bool checking = false;
     json_t* best = NULL;
     json_t* market;
     size_t i;
@@ -367,15 +369,27 @@ json_t* walt_select_signal(struct walt_client* c, const json_t* plan, json_t* co
         const char* symbol = name_of(contract);
         size_t base = strspn(symbol, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
         if (!base || base > 15 || strcmp(symbol + base, "-USDC") ||
-            (*requested && strcmp(symbol, requested)) || (!*requested && !strcmp(symbol, exclude)) ||
+            (*requested && strcmp(symbol, requested)) || (!*requested && json_object_get(seen, symbol)) ||
             !fresh(market, now) || json_is_false(json_object_get(market, "active")) || json_is_null(json_object_get(market, "rate")))
         {
             continue;
         }
 
         json_t* args = candle_query(schema, contract, frame, now);
+        if (args && c->signal_stage && !fetching)
+        {
+            c->signal_stage(c->context, false);
+            fetching = true;
+        }
+
         json_t* reply = args ? walt_candles(c, args) : NULL;
         json_decref(args);
+        if (reply && c->signal_stage && !checking)
+        {
+            c->signal_stage(c->context, true);
+            checking = true;
+        }
+
         json_t* result = reply ? analyze(contract, reply, frame, now, c->fixture) : NULL;
         json_decref(reply);
         if (c->restricted || c->revoked || c->lost_session)
@@ -398,6 +412,10 @@ json_t* walt_select_signal(struct walt_client* c, const json_t* plan, json_t* co
         {
             break;
         }
+    }
+    if (!best && !scanned && json_object_size(seen))
+    {
+        return json_pack("{s:{s:s}}", "decision", "status", "no_signal");
     }
     return best;
 }

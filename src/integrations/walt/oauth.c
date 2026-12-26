@@ -522,6 +522,7 @@ void walt_clear(struct walt_client* c, bool revoke)
         .allow_trading = c->allow_trading,
         .allow_auto = c->allow_auto,
         .alive = c->alive,
+        .signal_stage = c->signal_stage,
         .context = c->context,
     };
 }

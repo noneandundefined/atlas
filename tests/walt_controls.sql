@@ -169,7 +169,7 @@ BEGIN
     -- Test the direct worker's SQL path, including real button translation.
     -- No HTTP or executor process is running. The response is synthetic.
     UPDATE walt_settings SET trading=false WHERE space_id=src.memory_id;
-    UPDATE walt_executors SET ceiling='confirm',transport='direct' WHERE bot_id=b;
+    UPDATE walt_executors SET ceiling='confirm',transport='direct',connected_space=NULL WHERE bot_id=b;
     ASSERT private_telegram_enqueue(b,o,'{"kind":"text","topic_id":3,"update_id":6,"text":"/walt signal"}',100);
     UPDATE jobs SET state='running',attempt=1,lease_until=clock_timestamp()+interval '30 seconds'
         WHERE bot_id=b AND update_id=6 RETURNING id INTO STRICT jid;
@@ -227,6 +227,9 @@ BEGIN
         "rate":{"contract_id":1,"price":"2000"},"positions":[],"orders":[],"results":{"daily_loss_quote":"0"}
     }','{rate,timestamp_ms}',to_jsonb(trunc(extract(epoch FROM clock_timestamp())*1000)));
     gate_input := jsonb_build_object('job',preview,'attempt',1,'snapshot',snap);
+    UPDATE walt_settings SET wallet_policies='{}' WHERE space_id=src.memory_id;
+    ASSERT walt_gate(b,o,gate_input)->>'error'='policy';
+    UPDATE walt_settings SET wallet_policies=jsonb_build_object('BTC-USDC',wallet_limits) WHERE space_id=src.memory_id;
     result := walt_gate(b,o,gate_input);
     ASSERT result#>>'{arguments,takeProfit}'='2100' AND result#>>'{arguments,stopLoss}'='1960';
     result := result||jsonb_build_object('expiresAt',trunc(extract(epoch FROM clock_timestamp())*1000)+60000,

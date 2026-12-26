@@ -1,6 +1,6 @@
 """Parse public documents and validate research actions in the no-network sandbox."""
 import base64
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
@@ -155,13 +155,18 @@ def brand(host):
 
 
 def distinct_reports(rows):
-    titles = []
+    reports = []
     for row in rows:
         title = re.split(r"\s+[-|–—]\s+", row["title"], maxsplit=1)[0].casefold()
         words = set(re.findall(r"\w+", title))
-        if words and all(len(words & old) < .8 * len(words | old) for old in titles):
-            titles.append(words)
-    return len(titles)
+        body = set(re.findall(r"\w+", row["body"].casefold()))
+        # A reprint often keeps the wire text under a new headline. Ignore short feed boilerplate.
+        if words and all(len(words & old) < .8 * len(words | old) and
+                         ((len(body) < 8 and not re.search(r"\d", row["body"])) or
+                          len(body & other) < .8 * len(body | other))
+                         for old, other in reports):
+            reports.append((words, body))
+    return len(reports)
 
 
 def feed_rows(raw, kind):
@@ -336,7 +341,7 @@ def source_info(row):
     return {k: row[k] for k in ("url", "title", "publisher", "published")}
 
 
-def partial(state, reason):
+def partial(state, reason, excerpts=None):
     """Render only fetched metadata. Never trust a rejected model's text, URLs or actions."""
     if state["background"]:
         return failed(state)
@@ -347,6 +352,10 @@ def partial(state, reason):
         notice = "Полный текст недоступен. Ниже заголовки из открытых источников."
     elif reason in ("timeout", "deadline"):
         notice = "За отведённое время успел собрать заголовки и ссылки."
+    elif reason == "conflict":
+        notice = "Данные источников расходятся. Вот фрагменты для сверки."
+    elif reason == "unsupported":
+        notice = "Не удалось подтвердить вывод по источникам. Вот что в них сказано."
     else:
         notice = "Собрал заголовки и ссылки. Детали ещё предстоит подтвердить."
     body = headline+"\n"+notice
@@ -367,6 +376,8 @@ def partial(state, reason):
         if not url or url in seen:
             continue
         title = compact(row["title"])
+        if excerpts:
+            title = excerpts.get(row["id"], title)
         key = compact(title.split(" - ")[0]).casefold() if row["via"] == "google" else title.casefold()
         if key in seen:
             continue
@@ -385,7 +396,10 @@ def partial(state, reason):
         if len((body+line).encode("utf-16-le")) // 2 > (2050 if state.get("market_context") else 3750):
             continue
         body += line
-        sources.append(dict(source_info(row), title=title, url=url))
+        info = dict(source_info(row), url=url, title=title)
+        if excerpts and row["id"] in excerpts:
+            info["fragments"] = [title]
+        sources.append(info)
         seen.update((url, key))
     if not sources:
         return failed(state, "Не нашёл публикаций с подтверждённой датой за последние сутки." if state["fresh"]
@@ -441,6 +455,10 @@ def recent_alerts(state):
     return recent
 
 
+def excerpt_size(row):
+    return 3000 if row["read"] else (900 if row["via"] == "hn" else 220)
+
+
 def ask(state):
     if state["pending"]:
         return state
@@ -494,7 +512,7 @@ def ask(state):
         if row["published"]:
             data["published"] = datetime.fromtimestamp(row["published"], timezone.utc).isoformat()
         if phase != "pick":
-            size = 3000 if row["read"] else (900 if row["via"] == "hn" else 220)
+            size = excerpt_size(row)
             position = row.get("position", 0)
             data["excerpt"] = row["body"][position:position+size]
             if row["read"]:
@@ -523,6 +541,93 @@ def safe_text(value, size):
             not re.search(r"(?i)https?:|www\.|t\.me/|<a\s|tg:|\]\(|[\x00-\x08\u202a-\u202e]", value))
 
 
+MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+          "сентября", "октября", "ноября", "декабря")
+EVENT_DATE = re.compile(r"\b(?:(\d{4})-(\d{2})-(\d{2})|(\d{1,2})[./](\d{1,2})[./](\d{4})|"
+                        r"(\d{1,2}) ("+"|".join(MONTHS)+r") (\d{4}))\b", re.I)
+MOVES = (re.compile(r"\b(?:повыс|подня|вырос|подорож|увелич|rose\b|raised\b|hiked\b)", re.I),
+         re.compile(r"\b(?:пониз|сниз|упал|подешев|сократ|fell\b|lowered\b|cut\b)", re.I),
+         re.compile(r"\b(?:сохран|оставил|не изменил|kept\b|held\b)", re.I))
+METRIC = re.compile(r"\b(ставк|прибыл|выручк|убыт|инфляц|индекс|котировк|курс|цен|rate|profit|inflation|price)", re.I)
+VALUE = re.compile(r"[$€₽]?\s*[-+−]?\d+(?:[.,]\d+)?\s*(?:%|[$€₽]|usd[tc]?|eur|rub|руб\w*|доллар\w*)?", re.I)
+
+
+def recent_dates(fragment, today):
+    for match in EVENT_DATE.finditer(fragment):
+        try:
+            if match[1]:
+                day = date(int(match[1]), int(match[2]), int(match[3]))
+            elif match[4]:
+                day = date(int(match[6]), int(match[5]), int(match[4]))
+            else:
+                day = date(int(match[9]), MONTHS.index(match[8].casefold())+1, int(match[7]))
+        except ValueError:
+            return False
+        if not 0 <= (today-day).days <= 1:
+            return False
+    return True
+
+
+def statements(text):
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sentence = compact(sentence)
+        if re.search(r"\d|[%$€₽]", sentence) or any(move.search(sentence) for move in MOVES):
+            yield sentence
+
+
+def fragments(row):
+    # Never match a number in an unseen page, or accept a prefix cut off at the packet limit.
+    yield from statements(row["title"])
+    limit = row.get("position", 0) + excerpt_size(row)
+    body = row["body"]
+    if limit < len(body):
+        ends = [m.end() for m in re.finditer(r"[.!?](?=\s)", body[:limit+1])]
+        body = body[:ends[-1]] if ends else ""
+    yield from statements(body)
+
+
+def claim_key(sentence):
+    # Compare complete statements. A bare amount or quote inside a denial is insufficient.
+    return sentence.casefold().replace("−", "-").strip(" *«»\".!")
+
+
+def verify_claims(state, rows, text):
+    claims = {claim_key(sentence) for sentence in statements(text)}
+    checked = {}
+    observations = {}
+    excerpts = {}
+    conflict = False
+    today = datetime.fromtimestamp(state["now"], timezone.utc).date()
+    for row in rows:
+        for fragment in fragments(row):
+            if (not safe_text(fragment, 600) or SECRET.search(fragment) or
+                    (state["fresh"] and not recent_dates(fragment, today))):
+                continue
+            key = claim_key(fragment)
+            if key in claims:
+                claims.remove(key)
+                checked.setdefault(row["id"], []).append(fragment)
+            excerpts.setdefault(row["id"], fragment)
+
+            # Compare figures and direction within each reported measure, including disagreements
+            # between the headline and the article. Keep unrelated figures out of this comparison.
+            topic = METRIC.search(key)
+            if not topic:
+                continue
+            numbers = tuple(n.strip().replace(",", ".") for n in VALUE.findall(EVENT_DATE.sub("", key)))
+            moves = tuple(i for i, pattern in enumerate(MOVES) if pattern.search(key))
+            for kind, value in (("numbers", numbers), ("moves", moves)):
+                if value and observations.setdefault((topic[1], kind), value) != value:
+                    conflict = True
+                    excerpts[row["id"]] = fragment
+    if not claims and not conflict:
+        return checked, None
+    if state["background"]:
+        return {}, quiet(state, [state["candidate"]])
+    subset = dict(state, items=rows)
+    return {}, partial(subset, "conflict" if conflict else "unsupported", excerpts)
+
+
 def finish(state, decision):
     rows = select_rows(state, decision.get("sources"))
     text = decision.get("text")
@@ -532,6 +637,9 @@ def finish(state, decision):
         return failed(state)
     if state["fresh"] and any(not 0 <= state["now"]-r["published"] <= DAY for r in rows):
         return failed(state)
+    checked, fallback = verify_claims(state, rows, text)
+    if fallback:
+        return fallback
     result = {}
     if state["background"]:
         candidate = state["candidate"]
@@ -567,7 +675,7 @@ def finish(state, decision):
         rows.sort(key=lambda r: (r["id"] != candidate, r["id"] != reaction))
     elif set(decision) - {"action", "sources", "text", "prompt"}:
         return failed(state)
-    result["sources"] = [source_info(row) for row in rows]
+    result["sources"] = []
     body = text.strip()+"\n\n🔗 Источники"
     for row in rows:
         date = datetime.fromtimestamp(row["published"], timezone.utc).strftime(" · %d.%m") if row["published"] else ""
@@ -579,6 +687,12 @@ def finish(state, decision):
             else:
                 break
         body += link
+        source = source_info(row)
+        if row["id"] in checked:
+            source["fragments"] = checked.pop(row["id"])
+        result["sources"].append(source)
+    if checked:
+        return failed(state)
     if state.get("market_context") and body.endswith("Источники"):
         return partial(state, "unavailable")
     if state["background"]:

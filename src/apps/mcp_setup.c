@@ -111,10 +111,10 @@ json_t* mcp_walt_menu(PGconn* db, const struct atlas_config* config, const struc
     bool connected = json_is_true(json_object_get(data, "walt"));
     json_decref(data);
     const char* message = connected ? "Wallet подключён к этому проекту. Напиши «Дай сигнал AVAX» или «Присылай сильные сигналы»."
-                                    : "Нажми «Подключить Wallet». Открой ссылку на компьютере с Docker и выбери "
-                                      "агентский субсчёт в Walt. Подтверди торговый доступ perps.trade. "
-                                      "Я напишу сюда, когда проверю подключение.";
-    json_t* reply = page(json_sprintf("👛 Wallet MCP\n\n%s\n\nКаждую заявку ты подтверждаешь отдельно. "
+                                    : "Для аналитики без торговли отправь /walt readonly. Кнопка «Подключить Wallet» "
+                                      "запросит perps.trade, если торговый доступ разрешён. "
+                                      "Открой ссылку на компьютере с Docker и выбери агентский субсчёт в Walt.";
+    json_t* reply = page(json_sprintf("👛 Wallet MCP\n\n%s\n\nДля предпросмотра задай /walt limits. Каждую заявку ты подтверждаешь отдельно. "
                                       "При торговле с плечом можно потерять всю маржу.",
                                       message));
     return finish(reply, reply && walt_buttons(reply, connected) && add(reply, "Назад", "mcp_home", NULL));

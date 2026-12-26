@@ -5,12 +5,15 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 HOME = Path.home()/".config"/"atlas-telegram"
 ENV_FILE = Path(".env")
+WORKER_UID = 65532
 LIMITS = {
     "JOB_LEASE_SECONDS": 3600, "JOB_MAX_ATTEMPTS": 100, "BUTTON_TTL_SECONDS": 86400,
     "JOB_QUEUE_LIMIT": 1000000, "CONNECT_TIMEOUT_MS": 120000, "REQUEST_TIMEOUT_MS": 120000,
@@ -19,8 +22,9 @@ LIMITS = {
 MODEL_FIELDS = {"ATLAS_CHAT_PROVIDER", "ATLAS_CHAT_MODEL", "ATLAS_CHAT_API_KEY",
                 "ATLAS_INPUT_MICROUSD_PER_1000", "ATLAS_OUTPUT_MICROUSD_PER_1000"}
 FIELDS = set(LIMITS) | MODEL_FIELDS | {
+    "ATLAS_TELEGRAM_NOTION_SOURCE", "ATLAS_TELEGRAM_NOTION_VAULT", "ATLAS_TELEGRAM_NOTION_WRITES",
     "OWNER_TELEGRAM_ID", "TELEGRAM_BOT_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET",
-    "ATLAS_TURN_MICROUSD",
+    "ATLAS_TURN_MICROUSD", "ATLAS_TELEGRAM_PUBLISH_MODE", "ATLAS_TELEGRAM_MARKET", "ATLAS_TELEGRAM_TOOL_MODEL",
 }
 CMD = ["docker", "compose", "--env-file", "/dev/null", "-p", "atlas-telegram",
        "-f", "compose.yaml", "-f", "deploy/profiles/telegram.yaml"]
@@ -31,7 +35,8 @@ def run(settings, *args, **kwargs):
            if k not in FIELDS and not k.startswith(("ATLAS_", "TELEGRAM_", "COMPOSE_", "TRADING_",
                                                    "CHANNEL_ID", "EXTERNAL_WRITES", "PUBLISH_", "WALT_"))}
     env.update(settings)
-    return subprocess.run([*CMD, *args], env=env, check=True, **kwargs)
+    office = ["-f", "deploy/office.compose.yaml"] if settings.get("ATLAS_CONNECTOR_VAULT") else []
+    return subprocess.run([*CMD, *office, *args], env=env, check=True, **kwargs)
 
 
 def check(settings):
@@ -44,6 +49,7 @@ def check(settings):
         port, = service["ports"]
         assert (port["host_ip"], str(port["published"]), port["target"]) == ("127.0.0.1", str(number), number)
     assert all(services[name]["environment"]["ATLAS_MCP_CALLBACK"] == "true" for name in ("worker", "gateway"))
+    assert services["gateway"]["environment"]["ATLAS_TELEGRAM_NOTION_SOURCE"] == settings.get("ATLAS_TELEGRAM_NOTION_SOURCE", "")
     env = executor["environment"]
     assert env["TRADING_MODE"] == "confirm" and env["WALT_TRANSPORT"] == "direct"
     assert env["EXTERNAL_WRITES"] == "true"
@@ -57,19 +63,32 @@ def check(settings):
         assert env["TRADING_MODE"] == "off"
         assert (env.get("ATLAS_CHANNEL_BINDING") == "true") == publishing
         assert env.get("WALT_TRANSPORT") != "direct"
-        assert env["PUBLISH_MODE"] == ("approval" if publishing else "draft")
+        ceiling = settings.get("ATLAS_TELEGRAM_PUBLISH_MODE", "approval")
+        assert env["PUBLISH_MODE"] == (ceiling if publishing else "draft")
         assert env["EXTERNAL_WRITES"] == ("true" if publishing else "false")
         assert env["CHANNEL_ID"] == ""
-        assert env["ATLAS_BOARD_WRITES"] == env["ATLAS_CALENDAR_WRITES"] == "false"
+        vault = settings.get("ATLAS_CONNECTOR_VAULT") if publishing else None
+        assert env["ATLAS_CALENDAR_WRITES"] == "false"
+        assert env["ATLAS_BOARD_WRITES"] == (settings["ATLAS_TELEGRAM_NOTION_WRITES"] if vault else "false")
+        assert env.get("ATLAS_OFFICE_CONFIG") == ("/etc/atlas/office.json" if publishing else None)
+        assert env.get("ATLAS_CONNECTOR_VAULT") == ("/run/atlas-office" if vault else None)
+        mounts = [v for v in service.get("volumes", []) if v["target"] == "/run/atlas-office"]
+        if vault:
+            mount, = mounts
+            assert mount["type"] == "bind" and mount["source"] == vault and mount["read_only"]
+        else:
+            assert not mounts
         targets = {v["target"] for v in service.get("volumes", [])}
         assert ("/run/telegram" in targets) == (name in ("worker", "fast", "poll"))
         assert ("/run/atlas-credentials" in targets) == (name == "worker")
         assert ("/run/atlas-seal" in targets) == (name in ("gateway", "worker"))
         if name in ("worker", "fast"):
-            assert env["ATLAS_PROVIDER_TRANSPORT"] == "direct" and env["ATLAS_MARKET_TRANSPORT"] == "wallet"
-            assert not env.get("ATLAS_OFFICE_CONFIG")
+            assert env["ATLAS_PROVIDER_TRANSPORT"] == "direct" and env["ENABLE_MARKET_DEMO"] == "false"
+            assert env["ATLAS_MARKET_TRANSPORT"] == settings.get("ATLAS_TELEGRAM_MARKET", "wallet")
+            assert env["ATLAS_TELEGRAM_TOOL_MODEL"] == settings.get("ATLAS_TELEGRAM_TOOL_MODEL", "")
         assert "emulator" not in service.get("depends_on", {})
-    print("Личный Telegram · канал и Wallet MCP подключаются в чате. Каждая публикация и заявка требуют подтверждения.")
+    print("Личный Telegram · подключи канал в чате. Для автоматических выпусков нужно отдельное согласие. "
+          "Каждая заявка требует подтверждения.")
 
 
 def management_settings():
@@ -145,6 +164,14 @@ def private_settings(values):
         sys.exit("Проверь TELEGRAM_WEBHOOK_SECRET в .env или оставь поле пустым.")
     settings = dict(OWNER_TELEGRAM_ID=owner, TELEGRAM_BOT_ID=bot, TELEGRAM_WEBHOOK_SECRET=webhook,
                     ATLAS_PROVIDER_CONFIG_DIR=str(HOME/"catalog"), ATLAS_TURN_MICROUSD="10000")
+    ceiling = values.get("ATLAS_TELEGRAM_PUBLISH_MODE", "approval")
+    if ceiling not in ("approval", "auto"):
+        sys.exit("Укажи approval или auto в ATLAS_TELEGRAM_PUBLISH_MODE.")
+    settings["ATLAS_TELEGRAM_PUBLISH_MODE"] = ceiling
+    market = values.get("ATLAS_TELEGRAM_MARKET", "wallet")
+    if market not in ("wallet", "direct"):
+        sys.exit("Укажи wallet или direct в ATLAS_TELEGRAM_MARKET.")
+    settings["ATLAS_TELEGRAM_MARKET"] = market
     if values.get("ATLAS_TURN_MICROUSD") == "0":
         settings["ATLAS_TURN_MICROUSD"] = "0"
     elif values.get("ATLAS_TURN_MICROUSD"):
@@ -153,6 +180,45 @@ def private_settings(values):
         if values.get(name):
             settings[name] = str(positive(values, name, maximum))
     return settings
+
+
+def notion_settings(values, settings):
+    source = values.get("ATLAS_TELEGRAM_NOTION_SOURCE", "")
+    path = values.get("ATLAS_TELEGRAM_NOTION_VAULT", "")
+    writes = values.get("ATLAS_TELEGRAM_NOTION_WRITES", "false")
+    if writes not in ("true", "false"):
+        sys.exit("Укажи true или false в ATLAS_TELEGRAM_NOTION_WRITES.")
+    if not source and not path and writes == "false":
+        return {}
+
+    try:
+        identifier = uuid.UUID(source)
+        if not identifier.int or source.lower() not in (identifier.hex, str(identifier)):
+            raise ValueError
+    except ValueError:
+        sys.exit("Укажи UUID источника данных в ATLAS_TELEGRAM_NOTION_SOURCE.")
+
+    # Mount the directory so oauth.py can replace and revoke credentials atomically.
+    # The worker checks the file, its owner, bot, connection, origin and expiry on every request.
+    vault = Path(path)
+    try:
+        if (not vault.is_absolute() or ":" in path or vault.resolve(strict=True) != vault or
+                vault == Path.cwd() or Path.cwd() in vault.parents):
+            raise ValueError
+        info = vault.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != WORKER_UID or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        sys.exit(f"Проверь ATLAS_TELEGRAM_NOTION_VAULT. Нужен отдельный каталог вне проекта, UID {WORKER_UID}, режим 0700.")
+
+    settings["ATLAS_CONNECTOR_VAULT"] = str(vault)
+    settings["ATLAS_TELEGRAM_NOTION_WRITES"] = writes
+    if writes == "true":
+        settings["ATLAS_TELEGRAM_NOTION_SOURCE"] = str(identifier)
+    # Never redirect a running worker when preparing another data source.
+    settings["ATLAS_PROVIDER_CONFIG_DIR"] = str(HOME/("catalog-"+identifier.hex))
+    template = json.loads(Path("deploy/office.json").read_text())["notion"]
+    return {"notion": dict(template, source=str(identifier))}
 
 
 def tooken_prices():
@@ -211,6 +277,12 @@ def profile():
         if not chat_key:
             credentials.update(base=base, key=key)
 
+    tool_model = values.get("ATLAS_TELEGRAM_TOOL_MODEL", "")
+    if tool_model:
+        if not any(rate["model"] == tool_model and "input_microusd_per_1000" in rate for rate in prices):
+            sys.exit("Укажи ID текстовой модели из каталога в ATLAS_TELEGRAM_TOOL_MODEL.")
+        settings["ATLAS_TELEGRAM_TOOL_MODEL"] = tool_model
+
     identity = {name: settings[name] for name in ("OWNER_TELEGRAM_ID", "TELEGRAM_BOT_ID")}
     identity["PROVIDER_BASE"] = credentials["base"]
     path = HOME/"settings.json"
@@ -228,7 +300,7 @@ def profile():
 
     policy = json.loads(Path("examples/policy.json").read_text())
     policy["owner_permissions"] = ["text.read", "project.read"]
-    catalog = dict(providers=providers, office={}, prices=prices, policy=policy)
+    catalog = dict(providers=providers, office=notion_settings(values, settings), prices=prices, policy=policy)
     return settings, credentials, identity, catalog
 
 
@@ -242,7 +314,7 @@ def setup(check_only=False):
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     if HOME.is_symlink() or HOME.stat().st_uid != os.geteuid() or HOME.stat().st_mode & 0o077:
         sys.exit("Проверь владельца и режим 0700 каталога "+str(HOME))
-    catalog = HOME/"catalog"
+    catalog = Path(settings["ATLAS_PROVIDER_CONFIG_DIR"])
     catalog.mkdir(exist_ok=True)
     if catalog.is_symlink() or catalog.stat().st_uid != os.geteuid():
         sys.exit("Проверь каталог настроек провайдера.")

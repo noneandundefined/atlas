@@ -387,6 +387,22 @@ json_t* provider_models(const json_t* profile)
     return result;
 }
 
+static bool tools_allowed(const json_t* profile)
+{
+    if (tooken_profile(profile))
+    {
+        const char* model = getenv("ATLAS_TELEGRAM_TOOL_MODEL");
+        return model && *model && !strcmp(model, json_text(profile, "model"));
+    }
+
+    return !provider_direct() || json_is_true(json_object_get(profile, "tools"));
+}
+
+bool provider_tools_enabled(const json_t* profile)
+{
+    return tools_allowed(profile) && json_is_true(json_object_get(json_object_get(profile, "capabilities"), "tools"));
+}
+
 static json_t* capabilities(const json_t* profile, const json_t* response)
 {
     // The local service declares its streaming mode in the neutral probe.
@@ -397,7 +413,7 @@ static json_t* capabilities(const json_t* profile, const json_t* response)
         streaming = json_null();
     }
 
-    bool tools = provider_direct() ? json_is_true(json_object_get(profile, "tools")) : json_is_true(json_object_get(response, "atlas_tools"));
+    bool tools = provider_direct() ? tools_allowed(profile) : json_is_true(json_object_get(response, "atlas_tools"));
     json_t* vision = json_object_get(profile, "vision");
     if (vision && strcmp(json_text(profile, "protocol"), "responses"))
     {
@@ -612,7 +628,7 @@ static const char* generate(const json_t* profile, const char* text, const struc
 
     json_t* known = json_object_get(profile, "capabilities");
     bool tools = turn && json_array_size(turn->tools);
-    if (tools && !json_is_true(json_object_get(known, "tools")))
+    if (tools && !provider_tools_enabled(profile))
     {
         return "tools";
     }
