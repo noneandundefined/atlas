@@ -59,6 +59,9 @@ def handle(server, body):
                 if key in flags and isinstance(value, bool):
                     flags[key] = value
             return server.reply({"messages": messages})
+        if server.path == "/channel/getChatMemberCount":
+            assert body["chat_id"] < 0
+            return server.reply({"ok": True, "result": 321})
         if server.path == "/channel/getChatMember":
             return server.reply({"ok": True, "result": {"status": "administrator", "user": {"id": body["user_id"]},
                                                          "can_post_messages": flags["admin"]}})

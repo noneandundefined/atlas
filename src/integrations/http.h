@@ -15,6 +15,7 @@ struct http_request
     bool get;
     const char* method;
     bool mcp;
+    const char* mcp_version;
     // Optional borrowed, already percent-encoded form. Never a URL.
     const char* form;
     // Optional caller-owned 257-byte buffer for the MCP initialization response.
@@ -25,7 +26,14 @@ struct http_request
     const char* file_name;
     const char* file_field;
     bool telegram_form;
+    // Signed-off public text and the matching owner preview must stay identical.
+    bool literal_caption;
+    bool transcription_form;
+    bool image_request;
+    bool public_page;
+    bool research_turn;
     size_t download_limit;
+    size_t json_limit;
     bool (*progress)(void* context);
     bool (*chunk)(void* context, const char* text);
     const char* (*decode)(const json_t* profile, json_t* event, bool* done);

@@ -32,7 +32,39 @@ static json_t* fetch(bool demo, json_t* path, bool (*running)(void*), void* cont
     return response.body;
 }
 
-json_t* spot_read(bool demo, const char* symbol, const char* interval, json_int_t frame,
+static bool extend_history(json_t* bars, bool demo, const char* symbol, const char* interval,
+                           bool (*running)(void*), void* context)
+{
+    json_int_t cursor = json_integer_value(json_array_get(json_array_get(bars, 0), 0));
+    for (unsigned page = 0; page < 2; page++)
+    {
+        if (cursor <= 0)
+        {
+            return false;
+        }
+
+        json_t* path = json_sprintf("klines?symbol=%s&interval=%s&limit=100&endTime=%lld",
+                                    symbol, interval, (long long)cursor - 1);
+        json_t* earlier = fetch(demo, path, running, context);
+        size_t count = json_array_size(earlier);
+        json_int_t start = json_integer_value(json_array_get(json_array_get(earlier, 0), 0));
+        if (!json_is_array(earlier) || count > 100 || (count && (start <= 0 || start >= cursor)) ||
+            json_array_extend(bars, earlier))
+        {
+            json_decref(earlier);
+            return false;
+        }
+        json_decref(earlier);
+        if (count < 100)
+        {
+            break;
+        }
+        cursor = start;
+    }
+    return true;
+}
+
+json_t* spot_read(bool demo, const char* symbol, const char* interval, json_int_t frame, bool history,
                   bool (*running)(void*), void* context)
 {
     if (!symbol || !interval || !running || strlen(symbol) < 5 || strlen(symbol) > 20 ||
@@ -61,8 +93,9 @@ json_t* spot_read(bool demo, const char* symbol, const char* interval, json_int_
     {
         json_decref(path);
     }
-    if (!bars)
+    if (!bars || (history && !extend_history(bars, demo, symbol, interval, running, context)))
     {
+        json_decref(bars);
         json_decref(metadata);
         json_decref(clock);
         return NULL;

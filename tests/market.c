@@ -117,6 +117,48 @@ static json_t* first_fill(json_t* replay)
     return json_object_get(first, "execution");
 }
 
+static void history_tests(void)
+{
+    json_t* history = series(10);
+    json_t* rows = json_object_get(history, "candles");
+    json_t* initial = market_decide(history, &market_default_rules, 80, true);
+    assert(initial && json_object_get(initial, "levels"));
+
+    // Future bars reverse the trend. The historical decision must not change.
+    for (int i = 80; i < 300; i++)
+    {
+        int n = 10790 - (i - 79) * 10;
+        assert(!json_array_append_new(rows, json_pack("[iiiiii]", i, n + 10, n + 20, n - 10, n, 2000000000)));
+    }
+
+    json_t* after = market_decide(history, &market_default_rules, 80, true);
+    assert(json_equal(initial, after));
+    json_t* replay = market_replay(history, &market_default_rules);
+    assert(json_array_size(json_object_get(replay, "log")) == 260);
+    json_t* validation = json_object_get(replay, "validation");
+    assert(json_integer_value(json_object_get(validation, "start")) == 170);
+    assert(json_is_true(json_object_get(validation, "compared")));
+    assert(json_integer_value(json_object_get(validation, "closed")) > 0);
+
+    // Removing all liquidity from the held-out period changes only its result.
+    for (size_t i = 170; i < 300; i++)
+    {
+        assert(!json_array_set_new(json_array_get(rows, i), 5, json_integer(0)));
+    }
+
+    json_t* changed = market_replay(history, &market_default_rules);
+    json_t* second = json_object_get(changed, "validation");
+    assert(json_equal(json_object_get(validation, "horizon"), json_object_get(second, "horizon")));
+    assert(json_equal(json_object_get(validation, "baseline_ticks"), json_object_get(second, "baseline_ticks")));
+    assert(json_equal(json_object_get(validation, "alternative_ticks"), json_object_get(second, "alternative_ticks")));
+    assert(json_integer_value(json_object_get(second, "closed")) == 0);
+    json_decref(changed);
+    json_decref(replay);
+    json_decref(after);
+    json_decref(initial);
+    json_decref(history);
+}
+
 static void execution_tests(void)
 {
     json_t* rising = series(10);
@@ -171,6 +213,7 @@ static void execution_tests(void)
 int main(void)
 {
     strategy_tests();
+    history_tests();
     execution_tests();
 
     const int64_t clock = INT64_C(1800000000000);

@@ -20,6 +20,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_sandbox import restrict
 from feeds import parse as parse_feeds
+from research import research
+from comparisons import compare
 import layouts
 import lessons
 
@@ -139,7 +141,7 @@ def xlsx(book, record):
             record(f"{sheet.attrib['name']}!{ref}", value)
 
 
-def voice(data):
+def voice_pcm(data):
     import numpy as np
 
     with sf.SoundFile(io.BytesIO(data)) as audio:
@@ -149,7 +151,11 @@ def voice(data):
         samples = audio.read(dtype="float32", always_2d=True).mean(axis=1)
         if audio.samplerate != 16000:
             samples = np.interp(np.arange(0, len(samples), audio.samplerate/16000), np.arange(len(samples)), samples)
-        pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+        return (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+def voice(data):
+    pcm = voice_pcm(data)
 
     lib = c.CDLL("/opt/atlas-voice/libvosk.so")
     lib.vosk_set_log_level(-1)
@@ -206,7 +212,10 @@ def read_part(part, number, facts):
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
         for row, fields in enumerate(csv.reader(io.StringIO(text), dialect, strict=True), 1):
             require(len(fields) <= 256, LIMIT)
+            count = len(facts)
             record(f"строка {row}", " | ".join(fields))
+            if len(facts) > count:
+                facts[-1]["cells"] = [" ".join(field.split()) for field in fields]
 
 
 def export(fmt, lines):
@@ -357,7 +366,44 @@ def render_report(snapshot, fmt):
     return {"text": caption, "material": artifact}
 
 
+def media_bytes(part):
+    raw = base64.b64decode(part["data"], validate=True)
+    require(0 < len(raw) <= 4 << 20, LIMIT)
+    return raw
+
+
+def prepare_media(request):
+    # Strip metadata and share the existing per-request byte limit across the album.
+    if request["prepare"] == "vision":
+        parts = request["files"]
+        require(1 <= len(parts) <= 3, LIMIT)
+        images = []
+        for part in parts:
+            src = image(media_bytes(part))
+            for side in (640, 480, 320, 224, 160):
+                src.thumbnail((side, side))
+                buf = io.BytesIO()
+                src.save(buf, "JPEG", quality=76)
+                if buf.tell() <= 15000 // len(parts):
+                    break
+            require(buf.tell() <= 15000 // len(parts), LIMIT)
+            images.append(base64.b64encode(buf.getvalue()).decode())
+        return {"text": "Подготовлено", "material": {"images": images}}
+    else:
+        part, = request["files"]
+        raw = media_bytes(part)
+        import wave
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as target:
+            target.setparams((1, 2, 16000, 0, "NONE", ""))
+            target.writeframes(voice_pcm(raw))
+        require(buf.tell() <= 4 << 20, LIMIT)
+    return {"text": "Подготовлено", "material": {"input": base64.b64encode(buf.getvalue()).decode()}}
+
+
 def process(request):
+    if "prepare" in request:
+        return prepare_media(request)
     if "decision" in request:
         return layouts.signal_card(request["market"], request["decision"], request["op"],
                                    request.get("explanation"), request.get("replay"))
@@ -370,10 +416,19 @@ def process(request):
         return layouts.signal_demo(request["signal_demo"])
     if "lesson" in request:
         return lessons.render(request["lesson"], command)
+    if "web" in request:
+        return {"text": "OK", "material": research(request["web"])}
     if 'feeds' in request:
         return parse_feeds(request['feeds'])
     if "report" in request:
         return render_report(request["report"], request["format"])
+    if "generated" in request:
+        raw = base64.b64decode(request["generated"], validate=True)
+        require(raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) <= 4 << 20)
+        image(raw)
+        return {"text": "Изображение готово.", "material": {
+            "facts": [], "caption": request["prompt"], "kind": "photo", "name": "atlas-ai.png",
+            "data": request["generated"]}}
     if "preview" in request:
         src = image(base64.b64decode(request["preview"], validate=True))
         src.thumbnail((1200, 900))
@@ -388,6 +443,8 @@ def process(request):
     title = request.get("text", "") if not files else "\n".join(captions)
     verb, _, value = title.partition(" ")
     mode = verb[1:] if verb.startswith("/") else ""
+    if mode == "compare":
+        mode = ""
     facts = []
     artifact = {"facts": facts, "caption": title[:1024]}
     if mode in ("cover", "illustration", "edit", "chart"):
@@ -397,7 +454,7 @@ def process(request):
     else:
         for i, part in enumerate(files, 1):
             read_part(part, i, facts)
-        if not files and not value.strip():
+        if not files and (not mode or not value.strip()):
             facts.extend(request.get("facts", []))
         lines = [f"{f['part']} · {f['source']} — {f['text']}" for f in facts]
         if mode in ("pdf", "docx", "xlsx"):
@@ -407,6 +464,19 @@ def process(request):
             payload = export(mode, lines)
             artifact.update(kind="document", name="atlas."+mode, data=base64.b64encode(payload).decode("ascii"))
             text = "Документ подготовлен локально."
+        elif mode == "analyze" and files:
+            require(lines and value.strip(), "Добавь вопрос после /analyze и прикрепи читаемый документ.")
+            # Only the selected lines leave the sandbox. Never send the raw file.
+            words = {word.lower() for word in re.findall(r"\w{3,}", value)}
+            def score(index):
+                return -sum(word in facts[index]["text"].lower() for word in words)
+            selected = sorted(range(len(facts)), key=score)[:8]
+            artifact["excerpts"] = [dict(index=i, text=facts[i]["text"][:360]) for i in selected]
+            text = compare(value, facts) or "По материалу"
+        elif not mode and (answer := compare(title, facts)):
+            text = answer
+        elif not mode and not files:
+            return {"text": "В этом проекте нет подходящей таблицы. Пришли CSV и вопрос."}
         else:
             require(lines, "Не нашёл читаемых данных.")
             # Keep a reference for each member even when one document is long.
@@ -417,6 +487,8 @@ def process(request):
             previews = [line[:limit]+"…" if len(line) > limit else line for line in highlights if line]
             body = "\n".join(previews + [line for line in lines if line not in shown])
             text = (("Подпись — "+title[:500]+"\n") if title else "") + "Извлечено из материалов\n" + body[:3300]
+            if any(f["source"] == "изображение · OCR" for f in facts):
+                text += "\nДоступно только распознавание текста. График и объекты на изображении не анализировались."
     if "data" in artifact:
         require(len(payload) <= 5 << 20, LIMIT)
     require(len(json.dumps(artifact, ensure_ascii=False).encode()) < 7 << 20, LIMIT)

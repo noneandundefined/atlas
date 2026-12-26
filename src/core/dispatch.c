@@ -383,6 +383,12 @@ static int32_t run_native(struct execution* state, struct registered_tool* tool,
     }
 
     const struct registry_call* call = state->call;
+    json_t* projection = call->snapshot ? call->snapshot(call->context, tool->name,
+                                                         json_object_get(tool->module->manifest, "permissions"), input)
+                                        : NULL;
+    char* snapshot = projection ? json_dumps(projection, JSON_COMPACT) : NULL;
+    json_decref(projection);
+
     struct agent_call_v1 request = {
         .abi_version = AGENT_ABI_V1,
         .struct_size = sizeof(request),
@@ -396,9 +402,12 @@ static int32_t run_native(struct execution* state, struct registered_tool* tool,
         .initiator = call->initiator,
         .scope = call->scope,
         .dry_run = call->dry_run,
+        .snapshot_json = snapshot,
+        .snapshot_size = snapshot ? strlen(snapshot) : 0,
     };
 
     int32_t status = tool->module->api->run(&request);
+    free(snapshot);
     free(encoded);
 
     if (status == AGENT_CANCELLED || status == AGENT_DEADLINE || !alive(state))

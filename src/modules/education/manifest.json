@@ -22,6 +22,10 @@
     {
       "name": "course",
       "tool": "education.generate_course"
+    },
+    {
+      "name": "checklesson",
+      "tool": "education.validate_lesson"
     }
   ],
   "tools": [
@@ -39,6 +43,12 @@
     },
     {
       "name": "education.generate_course",
+      "version": 1,
+      "input_schema": "input.json",
+      "output_schema": "output.json"
+    },
+    {
+      "name": "education.validate_lesson",
       "version": 1,
       "input_schema": "input.json",
       "output_schema": "output.json"

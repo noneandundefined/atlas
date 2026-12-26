@@ -17,12 +17,14 @@ def check(release=False):
 
     if not release:
         run("build", "emulator", "check")
-    try:
-        run("up", "-d", "--wait", "--no-build", "db", "emulator")
-        run("run", "--rm", "-T", "--no-deps", "-v", str(output)+":/out", "check", "sh", "-ec",
-            "make -s migrate >/dev/null && python3 -u tests/handoff.py")
-    finally:
-        run("down")
+    for suite in ("resume", "handoff", "notion_handoff"):
+        # Each journey needs a fresh tmpfs database and fresh recipient counters.
+        try:
+            run("up", "-d", "--wait", "--no-build", "db", "emulator")
+            run("run", "--rm", "-T", "--no-deps", "-v", str(output)+":/out", "check", "sh", "-ec",
+                f"make -s migrate >/dev/null && python3 -u tests/{suite}.py")
+        finally:
+            run("down")
     print("handoff: ok · artifacts/handoff/README.md", flush=True)
 
 

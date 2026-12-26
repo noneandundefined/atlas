@@ -30,8 +30,22 @@ class Service(BaseHTTPRequestHandler):
         self.send({"data": [{"id": "vendor/chat-7"}]})
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.requests.append(self.path)
+        if self.path == "/local/v1/audio/transcriptions":
+            assert self.headers["Content-Type"].startswith("multipart/form-data")
+            assert b'name="model"\r\n\r\nspeech-1' in raw and b'name="file"; filename="voice.wav"' in raw
+            assert raw.count(b"RIFF") == 1 and not self.headers.get("Authorization")
+            return self.send({"text": "ready"})
+        body = json.loads(raw)
+        if self.path in ("/local/v1/images/generations", "/local/v1/images/edits"):
+            assert body["model"] == "paint-1" and body["n"] == 1 and body["output_format"] == "png"
+            assert not self.headers.get("Authorization")
+            if self.path.endswith("edits"):
+                assert body["prompt"] == "edit" and body["images"] == [{"image_url": "data:image/png;base64,cG5n"}]
+                return self.send({"data": [{"b64_json": "ZWRpdA=="}]})
+            assert body["prompt"] == "draw" and "images" not in body
+            return self.send({"data": [{"b64_json": "cG5n"}]})
         if self.path == "/local/v1/chat/completions" and not self.headers.get("Authorization"):
             return self.send({"choices": [{"message": {"content": "ready"}}]})
         if self.path == "/team/v1/chat/completions" and self.headers.get("Authorization") == "Bearer test-only":
@@ -83,7 +97,7 @@ with tempfile.TemporaryDirectory() as root:
              reply_field="result", error_field="problem", usage_field="stats", input_field="in",
              output_field="out", stream=False),
         dict(name="Local", base_url=http + "/local/v1", local=True, protocol="chat_completions",
-             auth="none", stream=False),
+             auth="none", stream=False, image_model="paint-1", speech_model="speech-1"),
         dict(name="Extension", base_url=http + "/codec", local=True, protocol="adapter",
              adapter="question", auth="none", stream=False),
     ]
@@ -103,7 +117,10 @@ with tempfile.TemporaryDirectory() as root:
                ATLAS_PROVIDER_CA=str(crt), ATLAS_PROVIDER_ADAPTER=str(Path("build/codec.so").absolute()))
     subprocess.run([sys.argv[1]], env=env, check=True)
     assert "/blocked" not in tls.requests
-    assert len(local.requests) == 4 and len(tls.requests) == 7, (local.requests, tls.requests)
+    assert len(local.requests) == 7 and len(tls.requests) == 7, (local.requests, tls.requests)
+    assert local.requests.count("/local/v1/audio/transcriptions") == 1
+    assert [path for path in local.requests if "/images/" in path] == [
+        "/local/v1/images/generations", "/local/v1/images/edits"]
     assert "test-only" not in (directory / "keys.json").read_text()
     for entry in [dict(catalog[0], local=False, base_url="http://gateway.example.org/v1"),
                   dict(catalog[0], local=False, auth="none", base_url="https://gateway.example.org/v1"),

@@ -18,7 +18,7 @@ static bool fixture(const char* endpoint)
                         strspn(suffix + 1, "abcdefghijklmnopqrstuvwxyz0123456789_-") == strlen(suffix + 1));
 }
 
-static json_t* rpc(const struct mcp_connection* connection, int id, const char* method, json_t* params)
+static json_t* rpc(struct mcp_connection* connection, int id, const char* method, json_t* params)
 {
     if (!params || !connection || !connection->endpoint || !connection->alive ||
         !connection->alive(connection->context) || !connection->authorized ||
@@ -37,15 +37,22 @@ static json_t* rpc(const struct mcp_connection* connection, int id, const char* 
     }
 
     bool direct = !fixture(connection->endpoint);
-    char* header = direct && connection->read_only ? access_header("mcp", connection->id, connection->endpoint) : NULL;
-    if (direct && !header)
+    bool vault = direct && !connection->managed;
+    char* header = vault && connection->read_only ? access_header("mcp", connection->id, connection->endpoint) : NULL;
+    json_t* session = *connection->session ? json_sprintf("Mcp-Session-Id: %s", connection->session) : NULL;
+    if ((vault && !header) || (connection->managed && !connection->read_only) || (*connection->session && !session))
     {
+        access_release(header);
+        json_decref(session);
         json_decref(request);
         return NULL;
     }
 
     struct http_request http = {
-        .authorization = header,
+        .authorization = connection->managed ? connection->authorization : header,
+        .extra_header = json_string_value(session),
+        .session_id = id == 1 ? connection->session : NULL,
+        .mcp_version = connection->version,
         .public_https = direct,
         .url = connection->endpoint,
         .body = request,
@@ -54,6 +61,8 @@ static json_t* rpc(const struct mcp_connection* connection, int id, const char* 
         .context = connection->context,
     };
     struct http_response response = http_post(&http);
+    connection->status = response.status;
+    json_decref(session);
     access_release(header);
     json_t* result = NULL;
     json_t* root = response.body;
@@ -98,14 +107,24 @@ static bool add_page(json_t* catalog, json_t* page)
     return true;
 }
 
-json_t* mcp_discover(const struct mcp_connection* connection)
+json_t* mcp_discover(struct mcp_connection* connection)
 {
+    if (!connection)
+    {
+        return NULL;
+    }
+    connection->session[0] = 0;
+    connection->version[0] = 0;
     json_t* init = json_pack("{s:s,s:{},s:{s:s,s:s}}", "protocolVersion", "2025-11-25",
                              "capabilities", "clientInfo", "name", "atlas", "version", ATLAS_VERSION);
     json_t* server = rpc(connection, 1, "initialize", init);
     const char* version = json_string_value(json_object_get(server, "protocolVersion"));
-    bool supported = version && !strcmp(version, "2025-11-25") &&
+    bool supported = version && (!strcmp(version, "2025-11-25") || !strcmp(version, "2025-06-18") || !strcmp(version, "2025-03-26")) &&
                      json_is_object(json_object_get(json_object_get(server, "capabilities"), "tools"));
+    if (supported)
+    {
+        memcpy(connection->version, version, sizeof(connection->version));
+    }
     json_decref(server);
     if (!supported || !rpc(connection, 0, "notifications/initialized", json_object()))
     {
@@ -151,15 +170,21 @@ json_t* mcp_discover(const struct mcp_connection* connection)
 bool mcp_matches(json_t* catalog, const char* name, json_t* input, json_t* output)
 {
     json_t* entry = json_object_get(catalog, name);
+    json_t* schema = json_object_get(entry, "outputSchema");
     return entry && json_equal(json_object_get(entry, "inputSchema"), input) &&
-           json_equal(json_object_get(entry, "outputSchema"), output);
+           ((!schema && !output) || json_equal(schema, output));
 }
 
-json_t* mcp_invoke(const struct mcp_connection* connection, const char* tool,
+json_t* mcp_invoke(struct mcp_connection* connection, const char* tool,
                    json_t* input_schema, json_t* output_schema, json_t* args)
 {
     json_t* catalog = mcp_discover(connection);
     bool found = mcp_matches(catalog, tool, input_schema, output_schema);
+    if (found && connection->managed)
+    {
+        json_t* hints = json_object_get(json_object_get(catalog, tool), "annotations");
+        found = json_is_true(json_object_get(hints, "readOnlyHint")) && !json_is_true(json_object_get(hints, "destructiveHint"));
+    }
     json_decref(catalog);
     if (!found)
     {
@@ -173,6 +198,22 @@ json_t* mcp_invoke(const struct mcp_connection* connection, const char* tool,
     if (!failure || json_is_false(failure))
     {
         output = json_incref(json_object_get(result, "structuredContent"));
+        if (!output && connection->managed && !output_schema)
+        {
+            json_t* content = json_object_get(result, "content");
+            size_t i;
+            json_t* item;
+            json_array_foreach(content, i, item)
+            {
+                json_t* type = json_object_get(item, "type");
+                json_t* text = json_object_get(item, "text");
+                if (json_is_string(type) && !strcmp(json_string_value(type), "text") && json_is_string(text))
+                {
+                    output = json_incref(text);
+                    break;
+                }
+            }
+        }
     }
 
     json_decref(result);

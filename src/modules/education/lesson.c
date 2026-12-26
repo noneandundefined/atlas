@@ -161,8 +161,65 @@ static bool course(json_t* pages, const struct figures* f)
                                                              f->fees, f->net, f->gross));
 }
 
+static bool sentence(json_t* text, size_t limit)
+{
+    const char* value = json_string_value(text);
+    return value && *value && strlen(value) <= limit && !strpbrk(value, "\r\n\t") &&
+           !strstr(value, "://") && !strstr(value, "t.me/") && !strpbrk(value, "0123456789");
+}
+
+static bool question_valid(json_t* question, const char* body)
+{
+    json_t* choices = json_object_get(question, "choices");
+    json_t* correct = json_object_get(question, "correct");
+    if (json_object_size(question) != 4 || !sentence(json_object_get(question, "question"), 240) ||
+        !sentence(json_object_get(question, "reason"), 320) || !json_is_integer(correct) ||
+        json_integer_value(correct) < 0 || json_integer_value(correct) > 2 || json_array_size(choices) != 3)
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < 3; i++)
+    {
+        json_t* choice = json_array_get(choices, i);
+        if (!sentence(choice, 120) || json_equal(choice, json_array_get(choices, (i + 1) % 3)))
+        {
+            return false;
+        }
+        bool quoted = strstr(body, json_string_value(choice)) != NULL;
+        if (quoted != (i == (size_t)json_integer_value(correct)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static json_t* validated_sections(const char* text)
+{
+    json_t* data = json_loads(text, JSON_REJECT_DUPLICATES, NULL);
+    json_t* sections = json_object_get(data, "sections");
+    bool ok = json_array_size(sections) == 5;
+    for (size_t i = 0; ok && i < 5; i++)
+    {
+        json_t* part = json_array_get(sections, i);
+        json_t* body = json_object_get(part, "body");
+        bool quiz = i == 1 || i == 2 || i == 4;
+        ok = json_object_size(part) == (quiz ? 3U : 2U) && sentence(json_object_get(part, "title"), 100) &&
+             sentence(body, 500) && (!quiz || question_valid(json_object_get(part, "quiz"), json_string_value(body)));
+    }
+    json_t* result = ok ? json_incref(sections) : NULL;
+    json_decref(data);
+    return result;
+}
+
 json_t* lesson_sections(const char* tool, const char* topic)
 {
+    if (!strcmp(tool, "education.validate_lesson"))
+    {
+        return validated_sections(topic);
+    }
+
     struct example example;
     struct figures f;
     json_t* pages = json_array();
@@ -180,7 +237,7 @@ json_t* lesson_sections(const char* tool, const char* topic)
     }
     else if (!parameters(topic, &example))
     {
-        ok = section(pages, "Доступная тема — комиссии", json_string("Укажи покупку, продажу и процент за каждую операцию. "
+        ok = section(pages, "Проверь параметры расчёта", json_string("Укажи покупку, продажу и процент за каждую операцию. "
                                                                      "Пример — комиссии | 10000 | 10200 | 0,1. До двух знаков после запятой."));
     }
     else if (calculate(example, &f))

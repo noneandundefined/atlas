@@ -1,5 +1,6 @@
 """Exercise the release in disposable Linux containers. No owner configuration or credentials."""
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import os
 import re
@@ -77,19 +78,28 @@ def build():
     labels = ["Платформа", "GCC", "Форматтер", "Python", "libchttpx", "libcurl", "libpq", "Jansson"]
     VERSIONS.update(zip(labels, details.splitlines(), strict=True))
     VERSIONS["Atlas"] = re.search(r"^VERSION := (.+)$", Path("Makefile").read_text(), re.M)[1]
+    digest = hashlib.sha256()
+    names = run("git", "ls-files", "--cached", "--others", "--exclude-standard", "--",
+                "src", "include", "migrations", "scripts", "tests", "deploy", "examples", "Makefile",
+                "windows.mk", "bootstrap.mk", "Dockerfile").splitlines()
+    for name in sorted(names):
+        digest.update(name.encode()+b"\0"+hashlib.sha256(Path(name).read_bytes()).digest())
+    VERSIONS["Базовая ревизия"] = run("git", "rev-parse", "--short", "HEAD")
+    VERSIONS["Исходники и тесты · SHA-256"] = digest.hexdigest()
     pinned = re.search(r"^CHTTPX_REV := (.+)$", Path("bootstrap.mk").read_text(), re.M)[1]
     if VERSIONS["libchttpx"] != pinned:
         raise RuntimeError("unexpected libchttpx revision")
-    passed("Собраны builder, emulator и runtime. Проверены профили demo, personal и channel")
+    passed("Собраны builder, emulator и runtime. Проверены профили demo, personal, telegram и channel")
 
     step("Запуск от непривилегированного пользователя и безопасные режимы")
     run("docker", "run", "--rm", "--network", "none", "--read-only",
         "--env-file", "deploy/local.env.example", RUNTIME, "sh", "-ec",
         'test "$(id -u)" != 0; test "$TRADING_MODE" = off; test "$PUBLISH_MODE" = draft; '
         'test "$EXTERNAL_WRITES" = false; test "$TELEGRAM_TRANSPORT" = local; '
-        'test ! -e /vault/keys.json; for binary in gateway worker scheduler trade-executor; do '
+        'test ! -e /vault/keys.json; for binary in gateway worker scheduler trade-executor telegram-poll; do '
         'test -x "/usr/local/bin/$binary"; done')
-    passed("off, draft, local, внешние записи выключены")
+    run("python3", "-B", "tests/telegram_profile.py", "--release")
+    passed("Демо с внешней записью и торговлей в режиме off. Проверен запуск частного профиля в изолированной сети без подключения к Telegram")
 
     step("Форматирование, unit и smoke")
     run("docker", "run", "--rm", "--network", "none", CHECK, "make", "-s", "fmt-check", "test", "smoke")
@@ -118,8 +128,10 @@ def integration():
     if any(error in log for error in ("runtime error:", "ERROR: AddressSanitizer", "ERROR: LeakSanitizer")):
         raise RuntimeError("sanitizer diagnostic in integration suite")
     expected = ["upgrade: saved provider", "sdk: separate build", "transport: 5 model protocols",
-                "automations:", "channel:", "controls:", "market:", "simulation:",
-                "walt: cancelled before claim", "walt: E10 protection", "integration: filtering"]
+                "A02: lesson retained", "materials: A03", "dialog: two tool results", "dialog: resumed second step",
+                "dialog: typed project tools", "automations:", "channel:", "controls:", "market:", "simulation:",
+                "A09: watch outage", "walt: cancelled before claim", "walt: E10 protection", "integration: filtering",
+                "MCP: scoped prompts", "Walt: button to isolated executor", "OAuth: public registration", "Telegram: remote receipts"]
     for marker in expected:
         if marker not in log:
             raise RuntimeError("missing suite result "+marker)
@@ -153,7 +165,10 @@ def main():
         build()
         step("Сценарии владельца и анализ проекта через вебхук")
         handoff_check.check(release=True)
-        passed("[Урок, доска, одобрение, отчёт, свой шлюз, вопросы модели и предложения задач](../handoff/README.md)")
+        for filename in ("dialogue.md", "notion.md", "lesson.pdf", "models.pdf", "bonds.pdf", "post.txt", "week.pdf"):
+            if not (Path("artifacts/handoff")/filename).stat().st_size:
+                raise RuntimeError("empty handoff artifact "+filename)
+        passed("[Поручение, повтор шага после перезапуска, уроки, авторизация доски, два режима доставки и сверка](../handoff/README.md)")
         try:
             integration()
         finally:

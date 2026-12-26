@@ -52,20 +52,23 @@ def run(port):
         "CREATE OR REPLACE FUNCTION publication_clock() RETURNS timestamptz LANGUAGE sql STABLE "
         "AS $$ SELECT instant FROM editorial_time $$")
     with worker(), worker("--fast"):
-        assert "сохранён" in say(port, 0, "/timezone Asia/Yekaterinburg")
-        assert "draft" in say(port, 1, "/channel")
+        assert "сохранён" in say(port, 0, "Мой часовой пояс Екатеринбург")
+        settings = say(port, 1, "Что с каналом?")
+        assert "draft" in settings and "Новости пока не проверяю" in settings and "/channel" not in settings
         assert "пропущен" in say(port, 2, "/post new")
         api = add(port, 3, "api", "api")
-        rss = add(port, 5, "rss", "rss")
+        rss = identifier(say(port, 5, "Добавь источник https://news.example.org/rss"))
+        assert "разрешён" in say(port, 6, f"Источник {rss} RSS Только с атрибуцией")
         search = add(port, 7, "search", "search")
         say(port, 9, "/channel query учебные события")
         say(port, 10, "/editor example PRIVATE_SAMPLE")
-        demo = preview(port, 11, "/post new")
+        demo = preview(port, 11, "Проверь новости рынка")
         assert "Черновик" in demo[1]["caption"] and "Одобрить" not in str(demo)
         assert "отменён" in press(port, demo, 12, "Отменить")
         assert not state()
         assert "3 дн." in say(port, 60, "/channel window 3")
-        say(port, 13, "Каждый день в 9 утра готовь черновик поста для канала")
+        assert sql("SELECT chat_action('Каждый день в 9 утра готовь черновик поста для канала')") == "/channel drafts 09:00"
+        assert "draft" in say(port, 13, "Предлагай посты каждый день в 09:00")
         assert sql("SELECT local_time FROM schedules WHERE purpose='edition' AND enabled") == "09:00:00"
         assert "auto" in say(port, 14, "/channel auto")
         schedule = int(sql("SELECT schedule_id FROM channel_policies WHERE schedule_id IS NOT NULL"))
@@ -159,5 +162,22 @@ def run(port):
         assert sql(f"SELECT count(*) FROM post_versions WHERE id={lost[0]}") == "0"
         assert "Нужна сверка" in say(port, 49, "/archive")
         assert "доставка" in say(port, 50, f"/post verify {lost[0]} {state()[-1]['message_id']}")
+        clock("2030-01-18 00:00+00")
+        count = len(state())
+        add(port, 70, "rss", "rss")
+        assert "draft" in say(port, 72, "Предлагай посты каждый день в 9")
+        slot = int(sql("SELECT schedule_id FROM channel_policies WHERE schedule_id IS NOT NULL"))
+        due = clock("2030-01-18 04:00+00")
+        assert tick(due) == 1 and tick(due) == 0
+        job, body = media(scheduled(slot))
+        assert "Черновик" in body["caption"] and "Одобрить" not in str(body) and len(state()) == count
+        assert sql(f"SELECT state FROM post_versions WHERE id={job}") == "draft"
+        assert "пауза" in say(port, 73, "Не предлагай посты")
+        assert "отключено" in say(port, 74, f"/unschedule {slot}")
+        reminder = identifier(say(port, 75, "Напомни завтра в 9:15 Сверить ленту"))
+        assert sql(f"SELECT (s.next_at AT TIME ZONE s.zone)::date=(u.received_at AT TIME ZONE s.zone)::date+1 "
+                   f"AND (s.next_at AT TIME ZONE s.zone)::time='09:15' AND s.message='Сверить ленту' "
+                   f"FROM schedules s,updates u WHERE s.id={reminder} AND u.update_id=1275") == "t"
+        assert "отключено" in say(port, 76, f"/unschedule {reminder}")
         sql("CREATE OR REPLACE FUNCTION publication_clock() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT now() $$")
         print("channel: 7 days, sources, daily fence, manual, privacy, revisions, admin, timeout and receipt ok", flush=True)

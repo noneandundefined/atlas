@@ -241,6 +241,21 @@ json_t* protocol_request(const json_t* profile, const char* text, bool stream,
     return request;
 }
 
+bool protocol_json_output(const json_t* profile, json_t* body)
+{
+    const char* base = json_text(profile, "base_url");
+    const char* model = json_text(profile, "model");
+    bool deepseek = !strcmp(base, "https://api.deepseek.com") ||
+                    !strcmp(base, "https://api.deepseek.com/v1") ||
+                    (!strcmp(base, "https://tooken.club/v1") && !strncmp(model, "deepseek-", 9));
+    if (!deepseek || !format(profile, "chat_completions"))
+    {
+        return true;
+    }
+
+    return !json_object_set_new(body, "response_format", json_pack("{s:s}", "type", "json_object"));
+}
+
 static bool add_message(json_t* messages, bool gemini, bool assistant, const char* text)
 {
     json_t* item;
@@ -346,13 +361,99 @@ fail:
     return false;
 }
 
-static json_t* tool_result(json_t* object, const char* key)
+static bool append_step(const json_t* profile, json_t* messages, json_t* step)
+{
+    json_t* call = json_object_get(step, "call");
+    const char* id = json_text(call, "id");
+    const char* name = json_text(call, "name");
+    json_t* args = json_object_get(call, "arguments");
+    json_t* result = json_object_get(step, "result");
+    char* input = json_dumps(args, JSON_COMPACT);
+    char* output = json_dumps(result, JSON_COMPACT);
+    json_t* request = NULL;
+    json_t* answer = NULL;
+
+    if (format(profile, "chat_completions"))
+    {
+        request = json_pack("{s:s,s:[{s:s,s:s,s:{s:s,s:s}}]}", "role", "assistant", "tool_calls",
+                            "id", id, "type", "function", "function", "name", name, "arguments", input);
+        answer = json_pack("{s:s,s:s,s:s}", "role", "tool", "tool_call_id", id, "content", output);
+    }
+    else if (format(profile, "responses"))
+    {
+        request = json_pack("{s:s,s:s,s:s,s:s}", "type", "function_call", "call_id", id,
+                            "name", name, "arguments", input);
+        answer = json_pack("{s:s,s:s,s:s}", "type", "function_call_output", "call_id", id, "output", output);
+    }
+    else if (format(profile, "anthropic"))
+    {
+        request = json_pack("{s:s,s:[{s:s,s:s,s:s,s:O}]}", "role", "assistant", "content",
+                            "type", "tool_use", "id", id, "name", name, "input", args);
+        answer = json_pack("{s:s,s:[{s:s,s:s,s:s}]}", "role", "user", "content",
+                           "type", "tool_result", "tool_use_id", id, "content", output);
+    }
+    else if (format(profile, "gemini"))
+    {
+        request = json_pack("{s:s,s:[{s:{s:s,s:O}}]}", "role", "model", "parts", "functionCall",
+                            "name", name, "args", args);
+        answer = json_pack("{s:s,s:[{s:{s:s,s:O}}]}", "role", "user", "parts", "functionResponse",
+                           "name", name, "response", result);
+    }
+
+    bool ok = input && output && request && answer && !json_array_append(messages, request) &&
+              !json_array_append(messages, answer);
+    json_decref(request);
+    json_decref(answer);
+    free(input);
+    free(output);
+    return ok;
+}
+
+bool protocol_steps(const json_t* profile, json_t* body, const json_t* steps)
+{
+    if (!json_array_size(steps))
+    {
+        return true;
+    }
+
+    const char* key = format(profile, "gemini") ? "contents" : "messages";
+    if (format(profile, "responses"))
+    {
+        key = "input";
+        if (json_is_string(json_object_get(body, key)))
+        {
+            json_t* items = json_pack("[{s:s,s:s}]", "role", "user", "content", json_text(body, key));
+            if (!items || json_object_set_new(body, key, items))
+            {
+                return false;
+            }
+        }
+    }
+
+    size_t i;
+    json_t* step;
+    json_array_foreach(steps, i, step)
+    {
+        if (!append_step(profile, json_object_get(body, key), step))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static json_t* tool_result(json_t* object, const char* key, const char* id)
 {
     const char* name = json_text(object, "name");
     json_t* args = json_object_get(object, key);
     json_t* values = json_is_string(args) ? json_loads(json_string_value(args), JSON_REJECT_DUPLICATES, NULL) : json_incref(args);
     json_t* call = *name && json_is_object(values) ? json_pack("{s:s,s:O}", "name", name, "arguments", values) : NULL;
     json_decref(values);
+    if (call && *id && (strlen(id) > 256 || json_object_set_new(call, "id", json_string(id))))
+    {
+        json_decref(call);
+        return NULL;
+    }
     return call;
 }
 
@@ -372,7 +473,8 @@ json_t* protocol_tool(const json_t* profile, json_t* response)
             return NULL;
         }
 
-        return tool_result(json_object_get(json_array_get(calls, 0), "function"), "arguments");
+        json_t* call = json_array_get(calls, 0);
+        return tool_result(json_object_get(call, "function"), "arguments", json_text(call, "id"));
     }
 
     json_t* parts = NULL;
@@ -414,7 +516,7 @@ json_t* protocol_tool(const json_t* profile, json_t* response)
                 return NULL;
             }
 
-            found = tool_result(item, key);
+            found = tool_result(item, key, json_text(item, format(profile, "responses") ? "call_id" : "id"));
             if (!found)
             {
                 return NULL;

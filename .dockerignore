@@ -9,7 +9,9 @@
 !scripts/**
 !migrations/**
 !deploy/local-providers.json
+!deploy/tooken-prices.json
 !deploy/emulator.py
+!deploy/research_fixture.py
 !deploy/media-packages.txt
 !deploy/materials.json
 !scripts/key.py

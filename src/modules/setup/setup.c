@@ -1,6 +1,8 @@
 #include "modules/setup/setup.h"
 #include "providers/local.h"
 #include "providers/policy.h"
+#include "providers/tooken.h"
+#include "integrations/mcp_access.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,7 +10,7 @@
 static bool secret_like(const char* text)
 {
     static const char* patterns[] = {"sk-", "AIza", "Bearer ", "api_key", "api-key", "ghp_", "token=",
-                                     "-----BEGIN", "atlas-local-fixture"};
+                                     "-----BEGIN", "atlas-local-fixture", "tc_live_", "tc_test_"};
 
     for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++)
     {
@@ -21,12 +23,22 @@ static bool secret_like(const char* text)
     return strlen(text) >= 32 && !strpbrk(text, " ./:\n");
 }
 
+bool setup_assistant_enabled(void)
+{
+    const char* transport = getenv("TELEGRAM_TRANSPORT");
+    const char* test = getenv("ATLAS_TEST_ASSISTANT");
+    return (transport && !strcmp(transport, "direct")) || (test && !strcmp(test, "1"));
+}
+
 bool setup_filter_input(json_t* event, const json_t* context)
 {
     const char* text = json_text(event, "text");
     const char* prompt = json_text(context, "action");
 
-    if (!*text || !strcmp(text, "/start") || !strcmp(text, "/providers") || !strcmp(text, "/cancel") || !strcmp(text, "/status"))
+    if (!*text || !strcmp(text, "/start") || !strcmp(text, "/help") ||
+        !strcmp(text, "/providers") || !strcmp(text, "/cancel") ||
+        !strcmp(text, "/status") || !strcmp(text, "/mcp") || !strcmp(text, "/walt account") ||
+        !strcmp(text, "/channel help"))
     {
         return true;
     }
@@ -34,10 +46,37 @@ bool setup_filter_input(json_t* event, const json_t* context)
     bool active = json_is_true(json_object_get(context, "active"));
     bool skip = secret_like(text) || (!active && !*prompt);
 
+    // Keep private prose out of legacy command, reply-to and prompt recognisers.
+    // Typed credentials and configuration forms are handled separately.
+    bool conversation = !*prompt || !strcmp(prompt, "learn_topic") || !strcmp(prompt, "dialog_argument") ||
+                        !strcmp(prompt, "learn_zone");
+    if (setup_assistant_enabled() && conversation && *text != '/' && !strcmp(json_text(event, "kind"), "text") &&
+        !json_object_get(event, "file_id") && !secret_like(text) && json_is_true(json_object_get(context, "profile")))
+    {
+        return !json_object_set_new(event, "kind", json_string("assistant"));
+    }
+
     if (*prompt && !json_object_get(event, "file_id"))
     {
+        bool address = !strcmp(prompt, "mcp_url");
+        if (address || !strcmp(prompt, "mcp_args"))
+        {
+            bool valid = !skip && (address ? mcp_address(text) : (*text == '{' && strlen(text) <= 2048));
+            return (valid || !json_object_del(event, "text")) &&
+                   !json_object_set(event, "prompt_id", json_object_get(context, "id"));
+        }
+
         const char* prefix = json_text(context, "prefix");
         size_t length = strlen(prefix);
+
+        // The owner can answer a follow-up directly. Keep the explicit
+        // prefix for older clients and the strict syntax for setup secrets.
+        if (!skip && active && text[0] != '/' &&
+            (!strcmp(prompt, "learn_topic") ||
+             (!strcmp(prompt, "dialog_argument") && strncmp(text, prefix, length) && strlen(text) <= 240)))
+        {
+            return !json_object_set(event, "prompt_id", json_object_get(context, "id"));
+        }
 
         if (!skip && length && !strncmp(text, prefix, length) && text[length] &&
             (strcmp(prompt, "address_input") || !strpbrk(text + length, "?#@")) &&
@@ -63,7 +102,8 @@ bool setup_filter_input(json_t* event, const json_t* context)
 
 bool setup_needs_model(const char* action)
 {
-    return !strcmp(action, "models") || !strcmp(action, "search_input") || !strcmp(action, "activate");
+    return !strcmp(action, "models") || !strcmp(action, "search_input") || !strcmp(action, "activate") ||
+           !strcmp(action, "dialog_argument");
 }
 
 static bool add(json_t* reply, const char* label, const char* action, json_t* selection)
@@ -105,27 +145,12 @@ static json_t* navigation(json_t* reply, json_t* selection, const char* back)
     return finish(reply, add(reply, "Назад", back, selection) && add(reply, "Отмена", "cancel", NULL));
 }
 
-static bool market_enabled(void)
+static json_t* home(json_t* message, bool active)
 {
-    const char* value = getenv("ENABLE_MARKET_DEMO");
-    return !value || !strcmp(value, "true");
-}
-
-static json_t* home(const char* message, bool active)
-{
-    json_t* reply = page(json_string(message));
-    bool ok = add(reply, "Провайдеры", "providers", NULL);
-
-    if (active)
-    {
-        ok = ok && add(reply, "Чат", "chat", NULL);
-        if (market_enabled())
-        {
-            ok = ok && add(reply, "Проверить рынок", "market", NULL);
-        }
-    }
-
-    return finish(reply, ok);
+    json_t* reply = page(message);
+    const char* models = tooken_enabled() && provider_direct() ? "🤖 Tooken Club" : "🤖 Провайдеры";
+    return finish(reply, reply && add(reply, models, "providers", NULL) &&
+                             (!active || add(reply, "🔌 Интеграции", "mcp_home", NULL)));
 }
 
 static const char* status(const json_t* features, const char* name)
@@ -154,8 +179,9 @@ static json_t* provider_title(const json_t* profile, bool skipped)
     }
 
     json_t* features = json_object_get(profile, "capabilities");
-    const char* advice = json_is_true(json_object_get(features, "tools")) ? "" : "\nДля вызова инструментов из модели выбери подключение с этой функцией. "
-                                                                                 "Команды бота доступны в /modules.";
+    const char* advice = json_is_true(json_object_get(features, "tools"))
+                             ? ""
+                             : "\nДля вызова инструментов из модели выбери подключение с этой функцией.";
 
     return json_sprintf("%s · %s · %s\nЧат — %s, поток — %s, вызов инструментов — %s."
                         "\nСхема JSON — %s, зрение — %s, изображения — %s, аудио — %s.%s"
@@ -166,8 +192,52 @@ static json_t* provider_title(const json_t* profile, bool skipped)
                         status(features, "images"), status(features, "audio"), advice);
 }
 
+static json_t* tooken_selection(const json_t* active)
+{
+    json_t* entry = provider_entry("https://tooken.club/v1", "chat_completions");
+    if (!tooken_profile(entry))
+    {
+        json_decref(entry);
+        return NULL;
+    }
+
+    // Keep the project and its memory when the owner rotates a key or changes models.
+    if (tooken_profile(active) &&
+        (json_object_set(entry, "id", json_object_get(active, "id")) ||
+         json_object_set(entry, "version", json_object_get(active, "version"))))
+    {
+        json_decref(entry);
+        return NULL;
+    }
+
+    return entry;
+}
+
 static json_t* providers(const json_t* profile, bool skipped, bool managing)
 {
+    if (provider_direct() && tooken_enabled())
+    {
+        json_t* entry = tooken_selection(profile);
+        bool active = tooken_profile(profile);
+        if (!entry)
+        {
+            return page(json_string("Не удалось загрузить настройки Tooken Club."));
+        }
+        json_t* title = active ? json_sprintf("🤖 Tooken Club\n\nТекст · %s\nИзображения · GPT Image 2.5 Sunburst\n\n"
+                                              "Можно попросить пост с фото, курс или отчёт прямо в чате.",
+                                              json_text(profile, "model"))
+                               : json_string("🤖 Tooken Club\nПодключи ключ и выбери модель для чата. "
+                                             "Для изображений будет использоваться тот же ключ.");
+        json_t* reply = page(title);
+        bool ok = reply &&
+                  add(reply, active ? "🧠 Выбрать модель" : "Tooken Club", "select", entry) &&
+                  (!active || add(reply, "🔑 Заменить ключ", "tooken_add", entry)) &&
+                  (!managing || !active || add(reply, "⬅️ Назад", "setup_home", NULL)) &&
+                  add(reply, "Отмена", "cancel", NULL);
+        json_decref(entry);
+        return finish(reply, ok);
+    }
+
     json_t* catalog = local_catalog();
 
     if (!catalog)
@@ -193,6 +263,7 @@ static json_t* providers(const json_t* profile, bool skipped, bool managing)
     json_decref(catalog);
     return finish(reply, (!managing || add(reply, "Мои подключения", "saved_list", NULL)) &&
                              add(reply, "Другой провайдер", "custom", NULL) &&
+                             (!managing || !json_object_size(profile) || add(reply, "Назад", "setup_home", NULL)) &&
                              add(reply, "Отмена", "cancel", NULL));
 }
 
@@ -236,6 +307,10 @@ static json_t* keys(json_t* selection)
     const char* base = json_text(selection, "base_url");
     json_t* items = provider_keys(selection);
     const char* hint = json_array_size(items) ? "Выбери по названию." : "Ключей нет. Добавь ключ на сервере через scripts/key.py и обнови список.";
+    if (!json_array_size(items) && tooken_profile(selection))
+    {
+        hint = "Ключей нет. Нажми «Ввести ключ Tooken Club».";
+    }
     json_t* reply = page(json_sprintf("Ключи для %s\n%s", base, hint));
     size_t i;
     json_t* key;
@@ -254,8 +329,10 @@ static json_t* keys(json_t* selection)
         }
     }
 
+    bool available = json_array_size(items) != 0;
     json_decref(items);
-    if (!add(reply, "Обновить список", "keys", selection))
+    if ((tooken_profile(selection) && !add(reply, "Ввести ключ Tooken Club", "tooken_add", selection)) ||
+        !add(reply, available ? "Обновить список" : "Проверить снова", "keys", selection))
     {
         return finish(reply, false);
     }
@@ -263,9 +340,65 @@ static json_t* keys(json_t* selection)
     return navigation(reply, selection, "select");
 }
 
+static json_t* models(json_t* selection, const char* filter);
+
+static json_t* saved_tooken_models(json_t* selection)
+{
+    json_t* items = provider_keys(selection);
+    json_t* reply = NULL;
+    size_t i;
+    json_t* item;
+    json_array_foreach(items, i, item)
+    {
+        if (json_is_true(json_object_get(item, "stored")) &&
+            !json_object_set(selection, "secret_ref", json_object_get(item, "secret_ref")))
+        {
+            reply = models(selection, "");
+            break;
+        }
+    }
+
+    json_decref(items);
+    return reply;
+}
+
+json_t* setup_tooken_receipt(const char* state, bool deleted, const json_t* profile)
+{
+    json_t* selection = tooken_selection(profile);
+    if (!selection)
+    {
+        return page(json_string("Открой /providers и проверь настройки Tooken Club."));
+    }
+
+    const char* notice = "Нужен только ключ tc_live_… без пробелов. Ключ не сохранён.";
+    if (!strcmp(state, "saved"))
+    {
+        notice = "Ключ Tooken Club сохранён в зашифрованном виде. Выбери модель.";
+    }
+    else if (!strcmp(state, "cancelled"))
+    {
+        notice = "Ввод отменён. Ключ не изменён.";
+    }
+    else if (!strcmp(state, "unavailable"))
+    {
+        notice = "Не удалось зашифровать ключ. Проверь том seal. Ключ не сохранён.";
+    }
+
+    const char* warning = deleted || !strcmp(state, "cancelled") ? "" : "\nЕсли сообщение содержало ключ, удали его вручную.";
+    json_t* reply = !strcmp(state, "saved") ? saved_tooken_models(selection) : NULL;
+    if (!reply)
+    {
+        reply = keys(selection);
+    }
+    json_decref(selection);
+    return finish(reply, reply && !json_object_set_new(reply, "text", json_sprintf("%s%s", notice, warning)));
+}
+
 static json_t* models(json_t* selection, const char* filter)
 {
-    json_t* list = provider_models(selection);
+    // Keep the key local until the owner explicitly requests a connection test.
+    bool tooken = tooken_profile(selection);
+    json_t* list = tooken ? tooken_models() : provider_models(selection);
     json_t* reply = page(json_string(json_array_size(list) ? "Выбери модель или введи её ID." : "Список моделей недоступен. Введи ID вручную."));
     size_t index;
     json_t* entry;
@@ -280,9 +413,10 @@ static json_t* models(json_t* selection, const char* filter)
             continue;
         }
 
+        const char* label = tooken && !strcmp(name, "deepseek-v4.1-flash-1214") ? "DeepSeek V4.1 Flash 1214" : name;
         json_t* candidate = json_copy(selection);
         bool ok = candidate && !json_object_set(candidate, "model", entry) &&
-                  add(reply, name, "review", candidate);
+                  add(reply, label, "review", candidate);
         json_decref(candidate);
 
         if (!ok)
@@ -296,49 +430,14 @@ static json_t* models(json_t* selection, const char* filter)
 
     json_decref(list);
 
-    if (!add(reply, "Ввести ID вручную", "manual", selection) ||
+    if ((tooken && !add(reply, "Заменить ключ", "tooken_add", selection)) ||
+        !add(reply, "Ввести ID вручную", "manual", selection) ||
         !add(reply, "Поиск", "search", selection))
     {
         return finish(reply, false);
     }
 
     return navigation(reply, selection, "keys");
-}
-
-static const struct
-{
-    const char* code;
-    const char* text;
-    const char* action;
-} errors[] = {
-    {"budget", "Запрос превышает лимит токенов или бюджета либо для модели не задан тариф.", "models"},
-    {"tools", "Модель не поддерживает вызов инструментов. Выбери другую модель в /providers.", "models"},
-    {"certificate", "Не удалось проверить сертификат. Проверь адрес и доверенный центр сертификации.", "address"},
-    {"key", "Неверный или отозванный ключ. Выбери другой.", "keys"},
-    {"access", "Недостаточно прав. Проверь доступ ключа.", "keys"},
-    {"address", "Неверный адрес API. Исправь адрес.", "address"},
-    {"model", "Модель не найдена. Проверь ID.", "manual"},
-    {"quota", "Лимит провайдера исчерпан. Выбери другой ключ.", "keys"},
-    {"format", "Несовместимый формат ответа. Проверь протокол.", "protocols"},
-    {"network", "Сервис недоступен. Повтори проверку позже.", "review"},
-};
-
-static size_t error_index(const char* code)
-{
-    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++)
-    {
-        if (!strcmp(code, errors[i].code))
-        {
-            return i;
-        }
-    }
-
-    return sizeof(errors) / sizeof(errors[0]) - 1;
-}
-
-const char* setup_error(const char* code)
-{
-    return errors[error_index(code)].text;
 }
 
 static json_t* activate(json_t* selection)
@@ -348,9 +447,9 @@ static json_t* activate(json_t* selection)
 
     if (error)
     {
-        json_t* reply = page(json_string(setup_error(error)));
+        json_t* reply = page(json_string(provider_error(error)));
 
-        if (!add(reply, "Исправить", errors[error_index(error)].action, selection) ||
+        if (!add(reply, "Исправить", provider_recovery(error), selection) ||
             json_object_set_new(reply, "usage", provider_usage(&turn)) ||
             json_object_set_new(reply, "model_error", json_true()))
         {
@@ -360,19 +459,29 @@ static json_t* activate(json_t* selection)
         return navigation(reply, selection, "review");
     }
 
-    const char* message = provider_direct() ? "Подключение проверено. Можно начать чат." : "Подключён локальный эмулятор. Напиши «Привет» или «Дай сигнал».";
-    if (json_object_get(selection, "id"))
+    const char* message = provider_direct() ? "✅ Подключение проверено. Напиши своими словами, чем помочь."
+                                            : "🧪 Подключён локальный эмулятор. Напиши своими словами, чем помочь.";
+    if (tooken_profile(selection))
     {
-        message = "Профиль обновлён. Назначения доступны в /providers.";
+        message = "✅ Tooken Club подключён. Напиши, например, «Придумай первый пост для канала с фото и ссылками».";
+    }
+    else if (json_object_get(selection, "id"))
+    {
+        message = "✅ Профиль обновлён. Для настройки задач открой «Провайдеры» → «Мои подключения».";
     }
 
-    json_t* reply = home(message, true);
+    json_t* reply = home(json_string(message), true);
     return finish(reply, reply && !json_object_set(reply, "activate", selection) &&
                              !json_object_set_new(reply, "usage", provider_usage(&turn)));
 }
 
 static json_t* wizard(const char* action, json_t* selection, const char* text)
 {
+    if (provider_direct() && tooken_enabled() && (!tooken_profile(selection) || !strcmp(action, "address") || !strcmp(action, "address_input") || !strcmp(action, "protocols") || !strcmp(action, "custom") || !strcmp(action, "name_input")))
+    {
+        return providers(NULL, false, false);
+    }
+
     if (!strcmp(action, "custom"))
     {
         json_t* empty = json_object();
@@ -402,12 +511,12 @@ static json_t* wizard(const char* action, json_t* selection, const char* text)
     {
         json_object_del(selection, "secret_ref");
         json_object_del(selection, "model");
-        json_object_del(selection, "base_url");
+        const char* back = json_object_get(selection, "base_url") ? "select" : "protocols";
 
         if (!*text || !provider_base(text, provider_direct()))
         {
             return prompt(selection, "Нужен адрес HTTPS без ключа. Пример «адрес https://api.example.org/v1».",
-                          "address_input", "protocols");
+                          "address_input", back);
         }
 
         size_t n = strlen(text);
@@ -416,22 +525,48 @@ static json_t* wizard(const char* action, json_t* selection, const char* text)
             n--;
         }
 
-        if (json_object_set_new(selection, "base_url", json_stringn(text, n)))
+        json_t* previous = json_copy(selection);
+        if (!previous || json_object_set_new(selection, "base_url", json_stringn(text, n)))
         {
+            json_decref(previous);
             return NULL;
         }
 
         if (!provider_configure(selection))
         {
-            return prompt(selection, "Адрес и протокол должны быть разрешены в серверном каталоге. Введи другой адрес.",
-                          "address_input", "protocols");
+            json_t* reply = prompt(previous, "Адрес и протокол должны быть разрешены в серверном каталоге. Введи другой адрес.",
+                                   "address_input", back);
+            json_decref(previous);
+            return reply;
         }
 
+        json_decref(previous);
         action = "select";
     }
 
     const char* base = json_text(selection, "base_url");
     const char* protocol = json_text(selection, "protocol");
+
+    if (tooken_profile(selection) && (!strcmp(action, "select") || !strcmp(action, "tooken_add")))
+    {
+        if (!strcmp(action, "select"))
+        {
+            json_t* saved = saved_tooken_models(selection);
+            if (saved)
+            {
+                return saved;
+            }
+        }
+
+        json_t* reply = prompt(selection,
+                               "Tooken Club · https://tooken.club/v1\n"
+                               "Отправь ключ tc_live_… отдельным сообщением. Он пройдёт через Telegram. "
+                               "Я попробую удалить сообщение и сохраню ключ зашифрованным в БД. "
+                               "Новый ключ заменит предыдущий ключ из чата для всех его подключений.\n"
+                               "Можно выбрать сохранённый ключ или отменить ввод.",
+                               "tooken_input", "providers");
+        return finish(reply, reply && add(reply, "Выбрать ключ", "keys", selection));
+    }
 
     if (!strcmp(action, "select"))
     {
@@ -621,6 +756,10 @@ static json_t* change_reply(json_t* selection, const char* operation, const char
 
 json_t* setup_saved(json_t* saved, const char* action, json_t* selection, json_t* event)
 {
+    if (provider_direct() && tooken_enabled())
+    {
+        return providers(NULL, false, false);
+    }
     if (!strcmp(action, "saved_list"))
     {
         return saved_list(saved);
@@ -686,7 +825,7 @@ json_t* setup_reply(json_t* event, const char* action, json_t* selection, json_t
 
     if (!strcmp(action, "cancel"))
     {
-        return home("Настройка отменена. Действующий профиль не изменился.", active);
+        return home(json_string("Настройка отменена. Действующий профиль не изменился."), active);
     }
 
     if (!strcmp(action, "providers") || !strcmp(text, "/providers") || (!active && !*action))
@@ -696,22 +835,36 @@ json_t* setup_reply(json_t* event, const char* action, json_t* selection, json_t
 
     if (skipped)
     {
-        return home("Ввод пропущен. Если это был ключ, отзови его и создай новый.", active);
+        return home(json_string("Ввод пропущен. Если это был ключ, отзови его и создай новый."), active);
     }
 
-    if (*action && strcmp(action, "chat"))
+    if (*action && strcmp(action, "chat") && strcmp(action, "setup_home"))
     {
+        if (!strncmp(action, "guide_", 6))
+        {
+            return home(json_string("Эта кнопка устарела. Напиши своими словами, что нужно сделать."), active);
+        }
+
         return wizard(action, selection, text);
     }
 
-    const char* heading = provider_direct() ? "Меню Atlas" : "Меню Atlas · локальная демонстрация";
-    const char* example = market_enabled() ? "📊 «Дай сигнал по эфиру»\n" : "";
-    json_t* welcome = json_sprintf("%s\n\nНапиши своими словами, что нужно сделать.\n\n"
-                                   "%s📝 «Подготовь пост для канала»\n"
-                                   "💡 «Анализируй проект и предлагай задачи»\n"
-                                   "📋 «Что уже сделано?»",
-                                   heading, example);
-    json_t* reply = welcome ? home(json_string_value(welcome), active) : NULL;
-    json_decref(welcome);
-    return reply;
+    if (!strcmp(text, "/help"))
+    {
+        const char* help = "Напиши своими словами, что хочешь получить. Можно сразу указать тему и аудиторию.\n\n"
+                           "«Сделай курс о комиссиях»\n"
+                           "«Придумай пост для канала»\n"
+                           "«Дай отчёт за неделю»\n"
+                           "«Как подключить канал?»\n\n"
+                           "Чтобы обсудить проект, спроси «Что уже сделано?». "
+                           "Чтобы я сам предлагал задачи, напиши «Анализируй проект». "
+                           "Отключить инициативу можно фразой «Не пиши первым».";
+        return home(json_string(help), active);
+    }
+
+    const char* greeting = provider_direct() ? "👋 Я Atlas, твой личный помощник."
+                                             : "👋 Я Atlas. Сейчас работает локальный эмулятор.";
+    json_t* welcome = json_sprintf("%s\n\nНапиши своими словами, что нужно сделать. Например, "
+                                   "«Дай отчёт за неделю» или «Придумай пост для канала».",
+                                   greeting);
+    return home(welcome, active);
 }

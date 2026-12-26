@@ -1,0 +1,8 @@
+# Explicit opt-in on top of the channel profile. Only the worker gets the vault.
+services:
+  worker:
+    environment:
+      ATLAS_OFFICE_CONFIG: /etc/atlas/office.json
+      ATLAS_CONNECTOR_VAULT: /run/atlas-office
+    volumes:
+      - ${ATLAS_CONNECTOR_VAULT:?select the office vault on the host}:/run/atlas-office:ro

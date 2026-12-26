@@ -1,0 +1,16 @@
+{
+  "id": "project",
+  "version": "1.0.0",
+  "kind": "native",
+  "enabled": true,
+  "roles": ["owner"],
+  "permissions": ["project.read"],
+  "requires": [],
+  "commands": [{"name": "summary", "tool": "project.summary"}],
+  "tools": [{
+    "name": "project.summary",
+    "version": 1,
+    "input_schema": "section.json",
+    "output_schema": "text.json"
+  }]
+}

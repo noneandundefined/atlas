@@ -34,6 +34,7 @@ static void verify_budget(void)
                                 "model", "metered", "max_tokens", 100);
     json_t* body = json_object();
     assert(!budget_prepare(&budget, profile, body));
+    assert(budget.disabled);
     assert(!setenv("ATLAS_TURN_MICROUSD", "33", 1));
     assert(budget_prepare(&budget, profile, body));
     assert(budget.estimated && budget.cost == 33);
@@ -46,6 +47,7 @@ static void verify_budget(void)
     assert(!unsetenv("ATLAS_TURN_TOKENS"));
     assert(!json_object_set_new(profile, "model", json_string("unknown")));
     assert(!budget_prepare(&budget, profile, body));
+    assert(budget.missing_rate);
     assert(!unsetenv("ATLAS_TURN_MICROUSD"));
     json_decref(profile);
     json_decref(body);
@@ -121,6 +123,23 @@ int main(int argc, char** argv)
             assert(turn.input_tokens == 12 && turn.output_tokens == 1);
             assert(!json_object_set_new(item, "model", json_string("bad")));
             assert(!strcmp(provider_probe(item), "format"));
+        }
+        else if (i == 2)
+        {
+            json_t* first = NULL;
+            json_t* second = NULL;
+            assert(!provider_image(item, "draw", NULL, &request, &first, &turn));
+            assert(!strcmp(json_string_value(first), "cG5n"));
+            assert(!provider_image(item, "edit", json_string_value(first), &request, &second, &turn));
+            assert(!strcmp(json_string_value(second), "ZWRpdA=="));
+            json_decref(second);
+            json_decref(first);
+
+            const char audio[46] = "RIFF";
+            json_t* answer = NULL;
+            assert(!provider_transcribe(item, audio, sizeof(audio), &request, &answer, &turn));
+            assert(!strcmp(json_string_value(answer), "ready"));
+            json_decref(answer);
         }
 
         assert(!json_object_set_new(item, "method", json_string("modified")));

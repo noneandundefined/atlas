@@ -36,3 +36,7 @@ profile-demo profile-personal profile-channel profile-check:
 
 handoff:
 	$(WSL) python3 scripts/handoff_check.py
+
+.PHONY: telegram-setup telegram-up telegram-down telegram-ps telegram-check
+telegram-setup telegram-up telegram-down telegram-ps telegram-check:
+	$(WSL) python3 scripts/telegram_setup.py $(patsubst telegram-%,%,$@)

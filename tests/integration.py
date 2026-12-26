@@ -65,6 +65,12 @@ def worker(*args):
 
 def filter_checks(port):
     assert request(port, "/health/ready")[0] == 200
+    sql("UPDATE atlas_migrations SET version=0 WHERE version=(SELECT max(version) FROM atlas_migrations)")
+    try:
+        assert request(port, "/health/ready")[0] == 503
+    finally:
+        sql("UPDATE atlas_migrations SET version=(SELECT max(version)+1 FROM atlas_migrations) WHERE version=0")
+    assert request(port, "/health/ready")[0] == 200
     assert post(port, message(1), "wrong_secret") == 403
     assert post(port, b"{") == 400
     assert post(port, b'{"update_id":2,"update_id":3}') == 400
@@ -78,10 +84,14 @@ def filter_checks(port):
         message(3, chat={"type": "private", "id": OWNER + 1}),
         {"update_id": 4, "channel_post": message(4)["message"]},
         {"update_id": 5, "callback_query": {"from": AUTHOR, "inline_message_id": "id"}},
+        {"update_id": 9, "callback_query": {**callback(9, "unknown", 1)["callback_query"],
+                                            "from": {"id": OWNER + 1, "is_bot": False}}},
         callback(6, "unknown", 1),
     ):
         assert post(port, incoming) == 200
     assert sql("SELECT count(*) FROM updates") == "0"
+    assert sql("SELECT (SELECT count(*) FROM jobs)+(SELECT count(*) FROM outbox)+"
+               "(SELECT count(*) FROM model_usage)") == "0"
 
 
 def outage(port):
@@ -107,7 +117,7 @@ def provider_menu(port):
     reply = json.loads(sql("SELECT payload FROM outbox WHERE kind='local.sendMessage'"))
     assert reply["chat_id"] == OWNER and reply["message_thread_id"] == 5
     buttons = reply["reply_markup"]["inline_keyboard"]
-    assert [row[0]["text"] for row in buttons] == ["OpenAI", "DeepSeek", "Gemini", "Другой провайдер", "Отмена"]
+    assert [row[0]["text"] for row in buttons] == ["OpenAI", "DeepSeek", "Gemini", "Tooken Club", "Другой провайдер", "Отмена"]
     print("local /start:", reply["text"], [row[0]["text"] for row in buttons], flush=True)
 
     original = int(sql("SELECT id FROM jobs WHERE update_id=7"))
@@ -145,24 +155,42 @@ def pick(port, previous, number, label):
     return token, message_id
 
 
+def check_home(reply):
+    labels = [button["text"] for row in reply["reply_markup"]["inline_keyboard"] for button in row]
+    assert labels == ["🤖 Провайдеры", "🔌 Интеграции"]
+    assert "Напиши своими словами" in reply["text"] and "/" not in reply["text"]
+
+
 def wizard(port):
     with worker(), worker("--fast"):
         pick(port, 11, 40, "Выбрать ключ")
         pick(port, 40, 41, "Демонстрационный ключ")
         pick(port, 41, 42, "demo-openai")
         token, msg = pick(port, 42, 43, "Проверить и подключить")
-        assert "локальный эмулятор" in reply_for(43)[1]["text"]
+        activated = reply_for(43)[1]
+        assert "локальный эмулятор" in activated["text"]
+        check_home(activated)
         assert post(port, callback(44, token, msg)) == 200
         assert sql("SELECT revision FROM chat_profiles") == "1"
         assert sql("SELECT count(*) FROM updates WHERE update_id=44") == "0"
 
     with worker(), worker("--fast"):
         assert post(port, message(45)) == 200
-        assert "Меню Atlas" in reply_for(45)[1]["text"]
+        home = reply_for(45)[1]
+        check_home(home)
+        assert "Atlas" in home["text"] and "Дай отчёт за неделю" in home["text"]
+        assert post(port, message(52, text="/help")) == 200
+        help_reply = reply_for(52)[1]
+        check_home(help_reply)
+        assert "Сделай курс о комиссиях" in help_reply["text"]
+        assert "Придумай пост для канала" in help_reply["text"]
+        pick(port, 52, 53, "🤖 Провайдеры")
+        assert "Выбери провайдера ИИ" in reply_for(53)[1]["text"]
         assert post(port, message(46, text="/providers")) == 200
         info = reply_for(46)[1]["text"]
         assert "demo-openai" in info and "поток — да" in info
-        assert "вызов инструментов — нет" in info and "зрение — не проверено" in info
+        assert "вызов инструментов — нет" in info and "зрение — да" in info
+        assert "изображения — да" in info and "аудио — да" in info and "Схема JSON — не проверено" in info
         assert "выбери подключение" in info
         assert sql("SELECT profile->'capabilities'->>'tools' FROM profile_versions") == "false"
         pick(port, 46, 47, "Gemini")
@@ -175,7 +203,7 @@ def wizard(port):
         assert sql("SELECT count(*) FROM updates WHERE event::text LIKE '%never-save-this%'") == "0"
         assert sql("SELECT count(*) FROM outbox WHERE payload::text LIKE '%never-save-this%'") == "0"
 
-        for number, text, expect in [(50, "Привет", "Привет!"), (51, "Дай сигнал", "Подходящих условий нет")]:
+        for number, text, expect in [(50, "Привет", "Привет!"), (51, "Дай сигнал по биткоину", "Подходящих условий нет")]:
             assert post(port, message(number, text=text)) == 200
             assert post(port, message(number, text=text)) == 200
             reply = reply_for(number)[1]["text"]
@@ -211,7 +239,7 @@ def custom_provider(port):
         assert "Ключей нет" in reply_for(115)[1]["text"]
         subprocess.run(["python3", "scripts/key.py", base, "Локальный", "--demo",
                         "--directory", "/tmp/atlas-vault"], check=True)
-        pick(port, 115, 116, "Обновить список")
+        pick(port, 115, 116, "Проверить снова")
         pick(port, 116, 117, "Локальный")
         assert "недоступен" in reply_for(117)[1]["text"]
         pick(port, 117, 118, "Ввести ID вручную")
@@ -376,6 +404,39 @@ def tool_selection(port):
                    "WHERE update_id=103 AND estimated AND input_tokens>0 AND output_tokens>0") == "1"
         print("selection: allowed schema, clarification, explicit approval, replay, rejection, cancel ok", flush=True)
 
+        for number, prompt in enumerate(("Сделай два шага", "Выполни последовательно", "Повторяй шаг", "Привет"), 370):
+            assert post(port, message(number, text=prompt)) == 200
+            answer = reply_for(number)[1]["text"]
+            expected = {372: "Остановил цепочку", 373: "Привет"}.get(number, "оба результата")
+            assert expected in answer, answer
+            assert sql("SELECT count(*) FROM dialog_steps s JOIN jobs j ON s.job_id=j.id "
+                       f"WHERE j.update_id={number}") == ("2", "2", "1", "0")[number-370]
+        print("dialog: two tool results, bounded repetitions and plain answer ok", flush=True)
+        assert post(port, message(374, text="Уточни второй шаг")) == 200
+        assert "следующим сообщением" in reply_for(374)[1]["text"]
+        assert sql("SELECT phase FROM dialog_runs r JOIN jobs j ON j.id=r.job_id WHERE j.update_id=374") == "waiting"
+
+    with worker(), worker("--fast"):
+        event = message(375, text="часть 1")
+        assert post(port, event) == post(port, event) == 200
+        assert "оба результата" in reply_for(375)[1]["text"]
+        assert sql("SELECT string_agg(ordinal::text,',' ORDER BY ordinal) FROM dialog_steps s "
+                   "JOIN dialog_runs r USING(job_id) JOIN jobs j ON j.id=r.root_id WHERE j.update_id=374") == "1,2"
+        assert post(port, message(376, text="Уточни второй шаг")) == 200
+        assert "следующим сообщением" in reply_for(376)[1]["text"]
+        pick(port, 376, 377, "Отмена")
+        assert "отменено" in reply_for(377)[1]["text"]
+        assert post(port, message(378, text="ответ часть 1")) == 200
+        assert "оба результата" not in reply_for(378)[1]["text"]
+        print("dialog: resumed second step after restart, replay and cancel ok", flush=True)
+        assert sql("SELECT phase FROM dialog_runs r JOIN jobs j ON j.id=r.job_id WHERE j.update_id=376") == "cancelled"
+        for number, prompt in enumerate(("Что в плане и сколько файлов?", "Сверь задачи и материалы"), 379):
+            assert post(port, message(number, text=prompt)) == 200
+            assert "Проверил план и материалы" in reply_for(number)[1]["text"]
+            assert sql("SELECT count(*) FROM dialog_steps s JOIN jobs j ON j.id=s.job_id "
+                       f"WHERE j.update_id={number}") == "2"
+        print("dialog: typed project tools returned scoped counts only", flush=True)
+
 
 def typed_selection(port):
     import shutil
@@ -521,6 +582,23 @@ def attachments(port):
         assert sql("SELECT facts->0->>'text' FROM materials m JOIN jobs j ON m.job_id=j.id "
                    "WHERE update_id=603") == "123456789012345678.0900"
         print("materials: PDF page citations, saved TTL, XLSX exact values and export ok", flush=True)
+
+        question = "На сколько процентов выросли расходы?"
+        send(626, "rise", caption=question)
+        answer = result(626)
+        assert "выросли на 25%, с 1 000 до 1 250. Разница — 250" in answer
+        assert "строки 2 и 3" in answer and "₽" not in answer and question not in answer
+        text(627, "А теперь сравни с ноябрём")
+        assert "25%" in result(627)
+        send(628, "fall", caption=question)
+        assert "снизились на 10%" in result(628)
+        send(629, "zero", caption=question)
+        assert "нулевой базе" in result(629)
+        send(630, "spring", caption="Сравни расходы за март и апрель")
+        assert "выросли на 10%" in result(630)
+        text(631, "А теперь сравни с мартом")
+        assert "выросли на 50%" in result(631)
+        print("materials: A03 growth, decline, zero base and scoped continuation ok", flush=True)
 
         data = send(604, "columns", media_group_id="batch", message_id=900)
         assert post(port, data) == 200
@@ -786,6 +864,8 @@ if __name__ == "__main__":
         tool_selection(port)
         typed_selection(port)
         profiles(port)
+        import conversation
+        conversation.run(port)
         attachments(port)
         schedules(port)
         import planning
@@ -816,6 +896,18 @@ if __name__ == "__main__":
         simulation.run(port)
         import walt
         walt.run(port)
+        import signal_feed
+        signal_feed.run(port)
+    from unittest.mock import patch
+    import integration
+    with patch.dict(integration.ENV, ATLAS_TEST_ASSISTANT="1"), gateway(GATEWAY, integration.ENV) as port:
+        import ai_conversation
+        ai_conversation.run(port)
+        import channel_binding
+        channel_binding.run(port)
+        import wallet_signals
+        wallet_signals.run(port)
+    with gateway(GATEWAY, ENV) as port:
         frozen_profile(port)
         revoked_key(port)
     capacity()

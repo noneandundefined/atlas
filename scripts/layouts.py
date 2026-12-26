@@ -209,6 +209,141 @@ def market_chart(snapshot):
     return artifact(caption, buf.getvalue(), "png", [])
 
 
+def change_24h(bars, width_ms):
+    """Compare two actual closes, never 24 bars of an arbitrary interval."""
+    if not width_ms or width_ms < 0:
+        return None
+    count, remainder = divmod(86_400_000, width_ms)
+    if remainder or len(bars) <= count:
+        return None
+    window = bars[-count-1:]
+    if any(b[0]-a[0] != width_ms for a, b in zip(window, window[1:])):
+        return None
+    previous = window[0][4]
+    if previous <= 0:
+        return None
+    return (Decimal(window[-1][4]-previous)*100/previous).quantize(Decimal("0.01"))
+
+
+def compact_chart(bars, levels, meta, percent, price):
+    """Draw the last 24 complete OHLC bars and the strategy's exact price levels."""
+    entry, target, stop = (levels[k] for k in ("entry", "target", "stop"))
+    short = levels["side"] == "short"
+    if len(bars) != 24 or bars[-1][4] != entry or not (target < entry < stop if short else stop < entry < target):
+        raise ValueError("Inconsistent signal")
+
+    image = Image.new("RGB", (1200, 736), "#F5F6F8")
+    draw = ImageDraw.Draw(image)
+    right = image.width-GUTTER
+    base = meta["base"]
+    side = "ШОРТ" if short else "ЛОНГ"
+    label_color = {"−": RED, "+": GREEN}.get(percent[:1], INK)
+
+    def label(x, y, text, size, color, width, bold=False, anchor="lm"):
+        face = font(size, bold)
+        used = draw.textlength(text, font=face)
+        if used > width:
+            size = int(size*width/used)
+            face = font(size, bold)
+        box = draw.textbbox((x, y), text, font=face, anchor=anchor)
+        if size < 27 or box[2]-box[0] > width+2 or box[0] < 0 or box[2] > image.width:
+            raise ValueError("Label outside signal card")
+        draw.text((x, y), text, font=face, fill=color, anchor=anchor)
+        return box[2]
+
+    label(GUTTER, 54, "Сигнал дня", 37, MUTED, 460, True)
+    if meta["mode"] == "fixture":
+        label(right, 54, "Синтетические данные", 32, MUTED, 610, anchor="rm")
+    end = label(GUTTER, 147, percent or base, 100, label_color if percent else INK, 575, True)
+    label(end+35, 162, f"{base} {side}" if percent else side, 49, INK, right-end-35, True)
+    subtitle = f"Закрытие {price(entry)} {meta['currency']}"
+    label(GUTTER, 229, subtitle+("  ·  изменение за 24 ч" if percent else ""), 34, MUTED, 1115)
+
+    # Reserve room for price tags before positioning candles, even for
+    # assets with very small tick sizes. Labels can move, levels never do.
+    markers = [(target, GREEN, "Цель"), (entry, label_color, "Вход"), (stop, RED, "Стоп")]
+    widest = max(draw.textlength(price(v), font=font(46, True)) for v, _, _ in markers)
+    tag_width = max(270, min(int(widest)+42, 380))
+    tag_left = right-tag_width
+    start, end = 158, tag_left-35
+    high = max(stop, target, max(row[2] for row in bars))
+    low = min(stop, target, min(row[3] for row in bars))
+
+    def x(i):
+        return start+(end-start)*i//23
+
+    def y(value):
+        return 615-(value-low)*314//(high-low)
+
+    last_day = None
+    months = "янв. февр. мар. апр. мая июн. июл. авг. сент. окт. нояб. дек.".split()
+    for i in range(0, 24, 6):
+        instant = datetime.fromtimestamp(bars[i][0]//1000, tz=timezone.utc)
+        new_day = instant.date() != last_day
+        tick = f"{instant.day} {months[instant.month-1]}" if new_day else instant.strftime("%H:%M")
+        last_day = instant.date()
+        draw.line((x(i), 265, x(i), 646), fill=GRID, width=3)
+        label(x(i), 688, tick, 33, MUTED, x(6)-x(0)-15, new_day, "mm")
+    label(right, 688, "UTC", 29, MUTED, 150, anchor="rm")
+
+    lines = [(y(v), v, color, name) for v, color, name in sorted(markers, reverse=True)]
+    middle = max(369, min(lines[1][0], 548))
+    positions = [min(lines[0][0], middle-76), middle, max(lines[2][0], middle+76)]
+    for (level, value, color, name), tag in zip(lines, positions):
+        for left in range(start, end, 24):
+            draw.line((left, level, min(end, left+13), level), fill=color, width=4)
+        draw.line((end, level, tag_left, tag), fill=color, width=3)
+        draw.line((132, tag, start, level), fill=color, width=3)
+        label(GUTTER, tag, name, 32, MUTED if value == entry else color, 88, True)
+        draw.rounded_rectangle((tag_left, tag-33, right, tag+33), 13, outline=color,
+                               width=4, fill=color if value == entry else "white")
+        label(tag_left+18, tag, price(value), 46, "white" if value == entry else color, tag_width-36, True)
+
+    half = (x(1)-x(0))//3
+    for i, (_, opening, top, bottom, close, _) in enumerate(bars):
+        if not 0 < bottom <= min(opening, close) <= max(opening, close) <= top:
+            raise ValueError("Invalid candle")
+        hue = RED if close < opening else GREEN if close > opening else MUTED
+        draw.line((x(i), y(top), x(i), y(bottom)), fill=hue, width=4)
+        head = y(max(opening, close))
+        draw.rectangle((x(i)-half, head, x(i)+half, max(head+3, y(min(opening, close)))), fill=hue)
+
+    buf = io.BytesIO()
+    image.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def compact_signal(snapshot, decision, price, stamp):
+    meta = snapshot["instrument"]
+    levels, indicators = decision["levels"], decision["indicators"]
+    base, currency = meta["base"], meta["currency"]
+    short = levels["side"] == "short"
+    marker, action = ("🔴", "Шорт") if short else ("🟢", "Лонг")
+    relation = "выше" if indicators["ema12"] > indicators["ema26"] else "ниже"
+    rsi = Decimal(indicators["rsi_bps"])/100
+    bars = snapshot["candles"]
+    delta = change_24h(bars, snapshot["parameters"].get("width_ms"))
+    percent = ""
+    if delta is not None:
+        percent = f"{delta:+.2f}%".replace("-", "−") if delta else "0.00%"
+    change = f" · {percent} за сутки" if percent else ""
+    closed = stamp(snapshot["closed_ms"]+1, "%d.%m %H:%M")
+    fixture = " · Синтетические данные" if meta["mode"] == "fixture" else ""
+    if meta["venue"] == "Wallet MCP · Walt":
+        hint = (f"«{action} {base}» покажет сумму, плечо, цель и стоп. Заявка уйдёт после подтверждения.\n\n"
+                "Хочешь получать сильные сигналы в фоне? Напиши «Присылай сильные сигналы».")
+    else:
+        hint = (f"«{action} {base}» покажет расчёт. При включённой торговле ты увидишь условия до отправки заявки.\n\n"
+                "Напиши «Только сильные сигналы», «Присылай сигналы реже» или «Отключи сигналы».")
+    caption = (f"⚡ **Рыночные сигналы**{fixture}\n\n"
+               f"{marker} **{base}** {price(levels['entry'])} {currency}{change}\n"
+               f"EMA 12 {relation} EMA 26 · RSI 14 — {rsi:.1f}\n"
+               f"{meta['venue']} · закрытие {closed} UTC\n\n"
+               f"{hint}")
+    png = compact_chart(bars[-24:], levels, meta, percent, price)
+    return artifact(caption, png, "png", [])
+
+
 def signal_card(snapshot, decision, op, explanation=None, replay=None):
     """Render a decision without inferring new levels from the picture."""
     meta, params = snapshot["instrument"], snapshot["parameters"]
@@ -241,6 +376,20 @@ def signal_card(snapshot, decision, op, explanation=None, replay=None):
         mean = f"{unit*replay['net_ticks']/total:.8f}".rstrip("0").rstrip(".") if total else "—"
         reference = "Без позиции" if m["benchmark"] == "cash" else "Удержание единицы"
         benchmark = price(m["benchmark_ticks"]) if m["benchmark_ticks"] is not None else "нет данных"
+        check = replay.get("validation")
+        validation = ""
+        if check:
+            cut = check["start"]
+            n = check["closed"]
+            rate = f"{Decimal(check['wins'])*100/n:.2f}%" if n else "—"
+            average = f"{unit*check['net_ticks']/n:.8f}".rstrip("0").rstrip(".") if n else "—"
+            choice = (f"Сравнение горизонтов {check['baseline']} и {check['alternative']} на {cut-split} свечах"
+                      if check["compared"] else "Мало закрытий для выбора, оставлен исходный горизонт")
+            validation = (f"\n\n{choice} · выбран {check['horizon']}.\n"
+                          f"Отдельная проверка — {len(bars)-cut} свечей · {stamp(bars[cut][0])} — "
+                          f"{stamp(snapshot['closed_ms'])} UTC\nЗакрыто {n} · открыто {check['open']} · "
+                          f"прибыльных {rate} · итог после затрат {price(check['net_ticks'])} {currency} · "
+                          f"среднее {average} · просадка {price(check['drawdown'])} {currency}.")
         return {"text": (f"📊 Историческая проверка · Trend v1\n{header}\n{dates}\n"
                          f"Прогрев отдельно — {split} · проверка — {len(bars)-split} свечей\n"
                          f"Закрыто — {replay['closed']} · прибыльных — {replay['wins']} · открыто — {replay['open']}\n"
@@ -250,7 +399,8 @@ def signal_card(snapshot, decision, op, explanation=None, replay=None):
                          f"Частичных входов {m['partial']} · пропусков кандидатов {m['rejected']}\n"
                          f"{fees}\nЗадержка после сигнала — {m['delay']} полных свечей до открытия. "
                          "Объём до 5% предыдущей свечи, максимум одна единица. При спорном порядке первым считаем стоп. "
-                         "Исторического стакана нет. Шорт только расчётный. Результат не относится к реальному счёту.")}
+                         "Исторического стакана нет. Шорт только расчётный. Результат не относится к реальному счёту."
+                         f"{validation}")}
 
     title = "📝 Paper · виртуальное наблюдение" if op == "paper" else "⚡ Рыночные сигналы"
     if decision["status"] != "candidate":
@@ -301,6 +451,12 @@ def signal_card(snapshot, decision, op, explanation=None, replay=None):
             f"{fees}\nЗаявок нет.")
     if op == "paper":
         return {"text": text}
+
+    if decision.get("compact") is True:
+        try:
+            return compact_signal(snapshot, decision, price, stamp)
+        except ValueError:
+            return {"text": text}
 
     labels = [stamp(recent[i][0], "%d.%m" if frame == "4h" else "%H:%M") for i in (0, 6, 12, 18)]
     try:

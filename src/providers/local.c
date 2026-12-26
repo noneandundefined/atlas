@@ -2,8 +2,10 @@
 #include "providers/protocol.h"
 #include "providers/policy.h"
 #include "providers/budget.h"
+#include "providers/tooken.h"
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 
 #include <curl/curl.h>
 #include <fcntl.h>
@@ -12,6 +14,74 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static const struct
+{
+    const char* code;
+    const char* text;
+    const char* action;
+} errors[] = {
+    {"budget", "Запрос превышает лимит токенов или расходов. Сократи запрос или проверь лимиты.", "models"},
+    {"tariff", "Не задан тариф для адреса и модели. Проверь ATLAS_MODEL_PRICES на сервере.", "models"},
+    {"tool_step", "Остановил цепочку. Проверь доступ, аргументы и повторы инструментов в /modules.", "models"},
+    {"disabled_budget", "Бюджет равен нулю. Выбери бесплатную модель или задай ATLAS_TURN_MICROUSD на сервере.", "models"},
+    {"tools", "Модель не поддерживает вызов инструментов. Выбери другую модель в /providers.", "models"},
+    {"images", "Генерация изображений недоступна. Проверь подключение модели для обложек.", "models"},
+    {"vision", "Подключённая модель не умеет анализировать фотографии. Чтобы прочитать надпись, пришли снимок без команды.", "models"},
+    {"audio", "Распознавание у провайдера не подключено. Пришли голосовое без команды, и я распознаю его локально.", "models"},
+    {"image_failed", "Не получил готовое изображение. Проверь доступ к генерации и баланс. Повторно запрос не отправлял.", "models"},
+    {"image_busy", "Не получил изображение. Сервис генерации временно недоступен. Попробуй позже.", "review"},
+    {"image_request", "Сервис отклонил запрос на изображение. Попробуй более короткое описание.", "review"},
+    {"image_limit", "Изображение слишком большое для обработки. Запрос не повторял.", "review"},
+    {"image_model", "Модель изображений недоступна на этом ключе. Проверь доступ в Tooken Club.", "models"},
+    {"certificate", "Не удалось проверить сертификат. Проверь адрес и доверенный центр сертификации.", "address"},
+    {"key", "Неверный или отозванный ключ. Выбери другой.", "keys"},
+    {"access", "Недостаточно прав. Проверь доступ ключа.", "keys"},
+    {"address", "Неверный адрес API. Исправь адрес.", "address"},
+    {"model", "Модель не найдена. Проверь ID.", "manual"},
+    {"quota", "Лимит провайдера исчерпан. Выбери другой ключ.", "keys"},
+    {"format", "Не удалось получить полный ответ модели. Действия не выполнены. Попробуй ещё раз.", "review"},
+    {"decision", "Пока ничего не сделал. Какой результат ты хочешь получить?", "review"},
+    {"truncated", "Ответ модели оборвался. Ничего не отправлял. Попробуй попросить короткий вариант.", "review"},
+    {"timeout", "Время ожидания ответа модели истекло. Действия не выполнены.", "review"},
+    {"dns", "Не удалось найти адрес сервиса модели. Проверь DNS и адрес подключения.", "address"},
+    {"connect", "Не удалось установить соединение с сервисом модели. Проверь доступность подключения.", "review"},
+    {"upstream", "Сервис модели вернул серверную ошибку. Повтори запрос позже.", "review"},
+    {"network", "Сервис недоступен. Повтори проверку позже.", "review"},
+};
+
+static size_t error_index(const char* code)
+{
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++)
+    {
+        if (!strcmp(code, errors[i].code))
+        {
+            return i;
+        }
+    }
+
+    return sizeof(errors) / sizeof(errors[0]) - 1;
+}
+
+const char* provider_error(const char* code)
+{
+    if (code && !strcmp(code, "uncertain"))
+    {
+        return "Результат прошлого запроса неизвестен. Повторный вызов остановлен.";
+    }
+
+    if (code && !strcmp(code, "scope"))
+    {
+        return "Проект, разрешения или версия инструмента изменились. Отправь поручение заново.";
+    }
+
+    return errors[error_index(code)].text;
+}
+
+const char* provider_recovery(const char* code)
+{
+    return errors[error_index(code)].action;
+}
 
 const char* json_text(const json_t* object, const char* field)
 {
@@ -179,6 +249,12 @@ static json_t* credentials(const json_t* profile, char* secret)
         }
     }
 
+    if (tooken_profile(profile) && (!secret || !valid))
+    {
+        bool resolved = tooken_credentials(profile, result, secret);
+        valid = valid || resolved;
+    }
+
     if (!valid)
     {
         goto fail;
@@ -322,9 +398,208 @@ static json_t* capabilities(const json_t* profile, const json_t* response)
     }
 
     bool tools = provider_direct() ? json_is_true(json_object_get(profile, "tools")) : json_is_true(json_object_get(response, "atlas_tools"));
-    return json_pack("{s:b,s:O,s:b,s:n,s:n,s:n,s:n}",
+    json_t* vision = json_object_get(profile, "vision");
+    if (vision && strcmp(json_text(profile, "protocol"), "responses"))
+    {
+        vision = json_false();
+    }
+
+    return json_pack("{s:b,s:O,s:b,s:n,s:O,s:O,s:O}",
                      "chat", 1, "stream", streaming, "tools", tools,
-                     "json_schema", "vision", "images", "audio");
+                     "json_schema", "vision", vision ? vision : json_null(),
+                     "images", *json_text(profile, "image_model") ? json_true() : json_null(),
+                     "audio", *json_text(profile, "speech_model") ? json_true() : json_null());
+}
+
+const char* provider_transcribe(const json_t* profile, const void* wav, size_t wav_size,
+                                const struct http_request* callbacks, json_t** text, struct provider_turn* usage)
+{
+    *text = NULL;
+    const char* model = json_text(profile, "speech_model");
+    if (!*model || !json_is_true(json_object_get(json_object_get(profile, "capabilities"), "audio")) ||
+        !provider_permitted(profile) || !wav || wav_size < 44 || wav_size > (4 << 20))
+    {
+        return "audio";
+    }
+
+    json_int_t cost;
+    const char* error = budget_media(profile, model, "speech_microusd", usage->spent_microusd, &cost);
+    if (error)
+    {
+        return error;
+    }
+
+    const char* base = provider_direct() ? json_text(profile, "base_url") : "http://emulator:8090/v1";
+    json_t* endpoint = json_sprintf("%s/audio/transcriptions", base);
+    json_t* body = json_pack("{s:s}", "model", model);
+    if (!body || !endpoint)
+    {
+        json_decref(endpoint);
+        json_decref(body);
+        return "format";
+    }
+    struct http_request request = {
+        .url = json_string_value(endpoint),
+        .body = body,
+        .transcription_form = true,
+        .file = wav,
+        .file_size = wav_size,
+        .progress = callbacks->progress,
+        .context = callbacks->context,
+    };
+    struct http_response response = send_request(profile, &request, false);
+    json_decref(body);
+    json_decref(endpoint);
+    usage->cost_microusd = cost;
+    usage->estimated = true;
+
+    json_t* value = json_object_get(response.body, "text");
+    if (!response.transport_error && !response.invalid && response.status == 200 &&
+        !json_object_get(response.body, "error") && json_string_length(value) > 0 && json_string_length(value) <= 4000)
+    {
+        *text = json_incref(value);
+    }
+    json_decref(response.body);
+    if (response.status == 401)
+    {
+        return "key";
+    }
+    return *text ? NULL : "format";
+}
+
+static const char* image_error(const struct http_response* response, bool tooken)
+{
+    const char* code = json_text(json_object_get(response->body, "error"), "code");
+    if (response->status == 401 || !strcmp(code, "invalid_api_key"))
+    {
+        return "key";
+    }
+
+    if (response->status == 402 || !strcmp(code, "insufficient_quota"))
+    {
+        return "quota";
+    }
+
+    if (response->transport_error == CURLE_OPERATION_TIMEDOUT || !strcmp(code, "upstream_timeout"))
+    {
+        return "timeout";
+    }
+
+    if (response->invalid || response->status == 413)
+    {
+        return "image_limit";
+    }
+
+    if (tooken && (response->status == 403 || response->status == 404 || !strcmp(code, "model_not_found")))
+    {
+        return "image_model";
+    }
+
+    if (tooken && (response->status >= 500 || response->status == 429 || !strcmp(code, "rate_limit_exceeded")))
+    {
+        return "image_busy";
+    }
+
+    if (tooken && (response->status == 400 || response->status == 422))
+    {
+        return "image_request";
+    }
+
+    return "image_failed";
+}
+
+const char* provider_image(const json_t* profile, const char* prompt, const char* source,
+                           const struct http_request* callbacks, json_t** image, struct provider_turn* usage)
+{
+    *image = NULL;
+    const char* model = json_text(profile, "image_model");
+    if (!*model || !json_is_true(json_object_get(json_object_get(profile, "capabilities"), "images")))
+    {
+        return "images";
+    }
+    if (!provider_permitted(profile) || !prompt || !*prompt || strlen(prompt) > 4096)
+    {
+        return "address";
+    }
+
+    json_int_t cost;
+    const char* error = budget_media(profile, model, "image_microusd", usage->spent_microusd, &cost);
+    if (error)
+    {
+        return error;
+    }
+
+    const char* base = provider_direct() ? json_text(profile, "base_url") : "http://emulator:8090/v1";
+    json_t* url = json_sprintf("%s/images/%s", base, source ? "edits" : "generations");
+    bool tooken = tooken_profile(profile);
+    json_t* body = tooken && !source ? json_pack("{s:s,s:s}", "model", model, "prompt", prompt)
+                                     : json_pack("{s:s,s:s,s:s,s:s,s:i}", "model", model, "prompt", prompt,
+                                                 "size", tooken ? "auto" : "1024x1024", "output_format", "png", "n", 1);
+    if (source && !tooken)
+    {
+        json_t* images = json_pack("[{s:o}]", "image_url", json_sprintf("data:image/png;base64,%s", source));
+        if (!images || json_object_set_new(body, "images", images))
+        {
+            json_decref(body);
+            body = NULL;
+        }
+    }
+    if (!body || !url)
+    {
+        json_decref(url);
+        json_decref(body);
+        return "format";
+    }
+
+    struct http_request request = {
+        .url = json_string_value(url),
+        .body = body,
+        .progress = callbacks->progress,
+        .context = callbacks->context,
+        .json_limit = 6 << 20,
+        .image_request = tooken,
+    };
+    unsigned char* original = NULL;
+    if (tooken && source)
+    {
+        size_t length = strlen(source);
+        if (length >= 4 && length <= (6 << 20) && length % 4 == 0)
+        {
+            original = malloc(length);
+        }
+        int bytes = original ? EVP_DecodeBlock(original, (const unsigned char*)source, (int)length) : -1;
+        if (bytes > 0)
+        {
+            bytes -= (source[length - 1] == '=') + (source[length - 2] == '=');
+        }
+        if (bytes < 8 || bytes > (4 << 20) || memcmp(original, "\x89PNG\r\n\x1a\n", 8))
+        {
+            free(original);
+            json_decref(url);
+            json_decref(body);
+            return "image_failed";
+        }
+        request.file = original;
+        request.file_size = (size_t)bytes;
+    }
+
+    struct http_response response = send_request(profile, &request, false);
+    free(original);
+    usage->cost_microusd = cost;
+    usage->estimated = true;
+    json_decref(url);
+    json_decref(body);
+
+    json_t* data = json_object_get(response.body, "data");
+    json_t* png = json_object_get(json_array_get(data, 0), "b64_json");
+    if (response.status == 200 && !response.transport_error && !response.cancelled &&
+        !json_object_get(response.body, "error") && json_array_size(data) == 1 && json_is_string(png))
+    {
+        *image = json_incref(png);
+    }
+    error = *image ? NULL : image_error(&response, tooken);
+    json_decref(response.body);
+    return error;
 }
 
 static const char* generate(const json_t* profile, const char* text, const struct http_request* stream,
@@ -343,9 +618,42 @@ static const char* generate(const json_t* profile, const char* text, const struc
     }
 
     // Tool arguments are decoded only from a complete, validated response.
-    bool streaming = stream && !tools && !json_is_false(json_object_get(known, "stream"));
+    bool vision = turn && turn->vision;
+    if (vision && (tools || turn->memory || turn->steps || !json_is_true(json_object_get(known, "vision")) ||
+                   strcmp(json_text(profile, "protocol"), "responses")))
+    {
+        return "vision";
+    }
+    bool streaming = stream && !vision && !tools && !(turn && (turn->buffered || turn->json_output)) &&
+                     !json_is_false(json_object_get(known, "stream"));
     json_t* endpoint = protocol_url(profile, streaming);
     json_t* body = protocol_request(profile, text, streaming, turn ? turn->system : NULL, turn ? turn->tools : NULL);
+    if (vision)
+    {
+        json_t* parts = json_pack("[{s:s,s:[{s:s,s:s}]}]", "role", "user", "content",
+                                  "type", "input_text", "text", text);
+        json_t* content = json_object_get(json_array_get(parts, 0), "content");
+        size_t i;
+        json_t* image;
+        bool valid = content && json_array_size(turn->vision) > 0 && json_array_size(turn->vision) <= 3;
+        json_array_foreach(turn->vision, i, image)
+        {
+            if (!valid || !json_is_string(image))
+            {
+                valid = false;
+                break;
+            }
+            json_t* item = json_pack("{s:s,s:o}", "type", "input_image",
+                                     "image_url", json_sprintf("data:image/jpeg;base64,%s", json_string_value(image)));
+            valid = item && !json_array_append_new(content, item);
+        }
+        if (!valid || json_object_set(body, "input", parts))
+        {
+            json_decref(body);
+            body = NULL;
+        }
+        json_decref(parts);
+    }
     const char* url = json_string_value(endpoint);
     if (!provider_direct() && url)
     {
@@ -354,7 +662,8 @@ static const char* generate(const json_t* profile, const char* text, const struc
         json_decref(endpoint);
         endpoint = local;
     }
-    if (!body || !endpoint || (turn && !protocol_history(profile, body, turn->memory)))
+    if (!body || !endpoint || (turn && turn->json_output && !protocol_json_output(profile, body)) ||
+        (turn && (!protocol_history(profile, body, turn->memory) || !protocol_steps(profile, body, turn->steps))))
     {
         json_decref(body);
         json_decref(endpoint);
@@ -366,7 +675,23 @@ static const char* generate(const json_t* profile, const char* text, const struc
     {
         json_decref(body);
         json_decref(endpoint);
-        return "budget";
+        if (budget.missing_rate)
+        {
+            return "tariff";
+        }
+        return budget.disabled ? "disabled_budget" : "budget";
+    }
+
+    if (turn)
+    {
+        budget.max_cost -= turn->spent_microusd;
+        budget.token_limit -= turn->spent_tokens;
+        if (!budget_account(&budget, 0, 0))
+        {
+            json_decref(body);
+            json_decref(endpoint);
+            return "budget";
+        }
     }
 
     struct http_request request = stream ? *stream : (struct http_request){0};
@@ -404,6 +729,12 @@ static const char* generate(const json_t* profile, const char* text, const struc
             break;
         }
 
+        if (turn && turn->json_output &&
+            !strcmp(json_text(json_array_get(json_object_get(response.body, "choices"), 0), "finish_reason"), "length"))
+        {
+            error = "truncated";
+            break;
+        }
         if (!streaming || response.body)
         {
             if (tools)
@@ -454,6 +785,22 @@ static const char* generate(const json_t* profile, const char* text, const struc
             response.transport_error == CURLE_SSL_CACERT_BADFILE)
         {
             error = "certificate";
+        }
+        else if (turn && turn->buffered && response.transport_error == CURLE_OPERATION_TIMEDOUT)
+        {
+            error = "timeout";
+        }
+        else if (turn && turn->buffered && response.transport_error == CURLE_COULDNT_RESOLVE_HOST)
+        {
+            error = "dns";
+        }
+        else if (turn && turn->buffered && response.transport_error == CURLE_COULDNT_CONNECT)
+        {
+            error = "connect";
+        }
+        else if (turn && turn->buffered && response.status >= 500)
+        {
+            error = "upstream";
         }
         else
         {

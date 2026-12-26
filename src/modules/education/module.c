@@ -55,8 +55,9 @@ static int32_t generate(const struct agent_call_v1* call)
     }
 
     json_t* rendered = lesson_export(sections, compact);
-    json_t* reply = json_pack("{s:o,s:o,s:s}", "text", rendered, "sections", sections,
-                              "source", "Учебный пример. Арифметика по условиям задачи.");
+    const char* source = !strcmp(call->tool, "education.validate_lesson") ? "Черновик модели. Сверены структура и ответы."
+                                                                          : "Учебный пример. Арифметика по условиям задачи.";
+    json_t* reply = json_pack("{s:o,s:o,s:s}", "text", rendered, "sections", sections, "source", source);
     char* encoded = reply ? json_dumps(reply, JSON_COMPACT) : NULL;
     json_decref(reply);
     if (!encoded)

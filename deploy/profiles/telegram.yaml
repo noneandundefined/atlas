@@ -1,0 +1,125 @@
+# Private polling. Only OAuth callbacks are bound to the host loopback.
+x-private: &private
+  OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:?set the numeric owner ID}
+  TELEGRAM_BOT_ID: ${TELEGRAM_BOT_ID:?set the numeric bot ID}
+  TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:?set a local secret}
+  TELEGRAM_TRANSPORT: direct
+  CHANNEL_ID: ""
+  PUBLISH_MODE: draft
+  EXTERNAL_WRITES: "false"
+  TRADING_MODE: "off"
+  ATLAS_MARKET_TRANSPORT: wallet
+  ENABLE_MARKET_DEMO: "false"
+  ATLAS_FEED_TRANSPORT: direct
+  ATLAS_BOARD_WRITES: "false"
+  ATLAS_CALENDAR_WRITES: "false"
+  ATLAS_MODULE_POLICY: /etc/atlas/policy.json
+
+x-sender: &sender
+  <<: *private
+  ATLAS_MCP_CALLBACK: "true"
+  ATLAS_TOOKEN_IMPORT: "true"
+  TELEGRAM_BOT_TOKEN_FILE: /run/telegram/token
+  ATLAS_PROVIDER_TRANSPORT: direct
+  CONNECT_TIMEOUT_MS: ${CONNECT_TIMEOUT_MS:-5000}
+  REQUEST_TIMEOUT_MS: ${REQUEST_TIMEOUT_MS:-40000}
+  ATLAS_PROVIDER_CATALOG: /etc/atlas/providers.json
+  ATLAS_MODEL_PRICES: /etc/atlas/prices.json
+
+x-ready: &ready
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  emulator:
+    profiles: [offline]
+  trade-executor:
+    depends_on: !override
+      <<: *ready
+    environment:
+      TRADING_MODE: confirm
+      WALT_TRANSPORT: direct
+      EXTERNAL_WRITES: "true"
+      PUBLISH_MODE: draft
+    ports: ["127.0.0.1:8765:8765"]
+    networks: [default, walt_egress]
+  gateway:
+    depends_on: !override
+      <<: *ready
+    ports: !override ["127.0.0.1:8766:8766"]
+    networks: !override [default]
+    environment:
+      <<: *private
+      ATLAS_MCP_CALLBACK: "true"
+      ATLAS_TOOKEN_IMPORT: "true"
+    volumes:
+      - seal:/run/atlas-seal:ro
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health/ready"]
+  scheduler:
+    depends_on: !override
+      <<: *ready
+    environment: *private
+  worker:
+    depends_on: !override
+      <<: *ready
+    networks: [default, telegram_out]
+    volumes:
+      - telegram:/run/telegram:ro
+      - keys_private:/run/atlas-credentials:ro
+      - seal:/run/atlas-seal:ro
+      - ${ATLAS_PROVIDER_CONFIG_DIR:?run make telegram-up}:/etc/atlas:ro
+    environment:
+      <<: *sender
+      # The owner must bind the channel and approve each exact draft in Telegram.
+      ATLAS_CHANNEL_BINDING: "true"
+      PUBLISH_MODE: approval
+      EXTERNAL_WRITES: "true"
+      ATLAS_CREDENTIALS_DIR: /run/atlas-credentials
+  fast:
+    depends_on: !override
+      <<: *ready
+    networks: [default, telegram_out]
+    volumes:
+      - telegram:/run/telegram:ro
+      - ${ATLAS_PROVIDER_CONFIG_DIR:?run make telegram-up}:/etc/atlas:ro
+    environment: *sender
+  poll:
+    image: atlas-runtime:local
+    build: .
+    command: ["telegram-poll"]
+    networks: [default, telegram_out]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    volumes:
+      - telegram:/run/telegram:ro
+    environment:
+      <<: *private
+      TELEGRAM_BOT_TOKEN_FILE: /run/telegram/token
+      CONNECT_TIMEOUT_MS: ${CONNECT_TIMEOUT_MS:-1500}
+      # getUpdates waits up to 20 seconds, independently of ordinary requests.
+      REQUEST_TIMEOUT_MS: "32000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+  provision:
+    profiles: [tools]
+    build:
+      context: .
+      target: emulator
+    network_mode: none
+    entrypoint: ["python3", "-B", "/provision.py"]
+    read_only: true
+    volumes:
+      - telegram:/run/telegram
+      - keys_private:/run/atlas-credentials
+      - seal:/run/atlas-seal
+      - vault:/vault
+networks:
+  telegram_out: {}
+  walt_egress: {}
+volumes:
+  telegram:
+  keys_private:
+  seal:

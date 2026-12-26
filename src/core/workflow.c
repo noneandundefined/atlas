@@ -298,6 +298,21 @@ static bool schema_check(json_t* schema, unsigned depth)
 
     if (strcmp(type, "object"))
     {
+        json_t* choices = json_object_get(schema, "enum");
+        if (choices && !strcmp(type, "string") && json_object_size(schema) == 2)
+        {
+            size_t index;
+            json_t* item;
+            json_array_foreach(choices, index, item)
+            {
+                if (!json_is_string(item) || !json_string_length(item))
+                {
+                    return false;
+                }
+            }
+            return json_array_size(choices) > 0;
+        }
+
         return json_object_size(schema) == 1 && (!strcmp(type, "string") ||
                                                  !strcmp(type, "integer") || !strcmp(type, "boolean") || !strcmp(type, "array"));
     }
@@ -350,6 +365,21 @@ bool schema_accepts(json_t* schema, json_t* value)
 
     if (strcmp(type, "object"))
     {
+        json_t* choices = json_object_get(schema, "enum");
+        if (choices)
+        {
+            size_t index;
+            json_t* item;
+            json_array_foreach(choices, index, item)
+            {
+                if (json_equal(item, value))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         return (!strcmp(type, "string") && json_is_string(value)) ||
                (!strcmp(type, "integer") && json_is_integer(value)) ||
                (!strcmp(type, "boolean") && json_is_boolean(value)) ||

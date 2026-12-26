@@ -1,5 +1,8 @@
 #include "modules/office/office.h"
 #include "integrations/office.h"
+#include "integrations/bot_api.h"
+#include "integrations/channel.h"
+#include "integrations/dialog.h"
 #include "providers/local.h"
 
 #include <stdlib.h>
@@ -100,10 +103,42 @@ static json_t* report(struct operation* ctx, json_t* snapshot, const char* forma
     return reply;
 }
 
+static json_t* audience(struct operation* ctx)
+{
+    if (!bot_api_publishing())
+    {
+        return NULL;
+    }
+
+    struct channel_client client = {.bot = ctx->config->bot_id, .context = ctx, .running = running};
+    json_t* selected = channel_target(&client, ctx->db, ctx->config, ctx->job);
+    json_decref(selected);
+    if (!client.id)
+    {
+        return NULL;
+    }
+    json_t* check = step(ctx, json_pack("{s:s,s:I}", "op", "audience", "channel", client.id));
+    bool permitted = json_is_true(json_object_get(check, "allowed"));
+    json_decref(check);
+    if (!permitted)
+    {
+        return NULL;
+    }
+
+    json_int_t members = channel_members(&client);
+    return json_pack("{s:I,s:I,s:s}", "channel", client.id, "count", members,
+                     "mode", getenv("TELEGRAM_TRANSPORT"));
+}
+
 static json_t* synchronize(struct office_client* client, json_t* command)
 {
     struct operation* ctx = client->context;
     json_t* items = json_object_get(command, "items");
+    int64_t next_draft = 0;
+    if (!dialog_stage(ctx->db, ctx->config, ctx->job, ctx->stopping, &next_draft, "Проверяю, что изменилось в задачах…"))
+    {
+        return NULL;
+    }
     json_t* checked = json_array();
     if (!checked)
     {
@@ -136,8 +171,14 @@ static json_t* synchronize(struct office_client* client, json_t* command)
         return json_pack("{s:o}", "text", summary);
     }
 
-    json_t* snapshot = step(ctx, json_pack("{s:s,s:O,s:b,s:o}", "op", "snapshot",
-                                           "weekly", json_object_get(command, "weekly"), "fixture", !client->direct, "checked", checked));
+    if (!dialog_stage(ctx->db, ctx->config, ctx->job, ctx->stopping, &next_draft, "Собираю отчёт…"))
+    {
+        json_decref(checked);
+        return NULL;
+    }
+    json_t* snapshot = step(ctx, json_pack("{s:s,s:O,s:b,s:o,s:o?}", "op", "snapshot",
+                                           "weekly", json_object_get(command, "weekly"), "fixture", !client->direct,
+                                           "checked", checked, "audience", audience(ctx)));
     json_t* reply = report(ctx, snapshot, "png", ctx->job->id);
     json_decref(snapshot);
     return reply;
@@ -146,7 +187,7 @@ static json_t* synchronize(struct office_client* client, json_t* command)
 static json_t* execute(struct office_client* client, json_t* command)
 {
     struct operation* ctx = client->context;
-    if (!command || json_object_get(command, "text"))
+    if (!command || json_object_get(command, "text") || json_object_get(command, "initiative"))
     {
         return json_incref(command);
     }
@@ -190,6 +231,15 @@ static json_t* execute(struct office_client* client, json_t* command)
     return reply;
 }
 
+bool office_plan_request(const struct atlas_job* job)
+{
+    const char* text = json_text(job->event, "text");
+    return !strcmp(job->action, "idea_plan") ||
+           (!*job->action && json_object_size(job->profile) && !strcmp(json_text(job->event, "kind"), "text") &&
+            (!strncmp(text, "/insights decide plan ", 22) || !strcmp(text, "/services") ||
+             !strcmp(text, "/sync ideas on") || !strcmp(text, "/sync ideas off")));
+}
+
 json_t* office_reply(PGconn* db, const struct atlas_config* config, const struct atlas_job* job,
                      const volatile sig_atomic_t* stopping, office_renderer renderer)
 {
@@ -219,8 +269,13 @@ json_t* office_reply(PGconn* db, const struct atlas_config* config, const struct
         .allowed = allowed,
         .running = running,
     };
-    json_t* command = step(&ctx, json_pack("{s:s,s:o}", "op", "prepare", "targets", office_targets(&client)));
+    json_t* command = step(&ctx, json_pack("{s:s,s:o,s:b,s:b}", "op", "prepare", "targets", office_targets(&client), "fixture", !direct,
+                                           "idea_board", office_plan_request(job)));
     json_t* reply = execute(&client, command);
+    if (json_is_integer(json_object_get(json_object_get(command, "item"), "idea_id")) && reply)
+    {
+        json_object_set_new(reply, "text", json_sprintf("Добавил задачу в план проекта.\n%s", json_text(reply, "text")));
+    }
     json_decref(command);
     json_decref(client.settings);
     return reply;

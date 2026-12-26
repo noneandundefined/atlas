@@ -22,6 +22,9 @@ struct registry_call
     void (*progress)(void* context, const char* text, size_t size);
     void* context;
     bool dry_run;
+    // Optional. Returns owned JSON for the named tool or NULL. Arguments
+    // are borrowed for the synchronous executor callback.
+    json_t* (*snapshot)(void* context, const char* tool, json_t* permissions, json_t* input);
 };
 
 // All registry operations run on the owning worker. On failure reload leaves

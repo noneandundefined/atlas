@@ -1,0 +1,31 @@
+{
+  "catalog": "https://tooken.club/models",
+  "checked_on": "2026-12-26",
+  "fx_source": "https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To=26.12.2026",
+  "rub_per_usd_x10000": 819040,
+  "image": {
+    "model": "gpt-image-2.5-sunburst",
+    "kopecks_per_million": 600,
+    "estimated_tokens": 32768
+  },
+  "kopecks_per_million": {
+    "deepseek-v4.1-flash-1214": 210,
+    "deepseek-v4-pro": 600,
+    "qwen3.8-flash": 150,
+    "minimax-m3.1-flash-preview": 600,
+    "gemini-4-hydrogen": 1080,
+    "deepseek/deepseek-v4.1-flash-1214-uncensored": 1050,
+    "gpt-6.2-sol": 600,
+    "gpt-6.3-astra": 900,
+    "gpt-6-luna": 600,
+    "gpt-6.1-terra": 480,
+    "claude-fable-5-2": 600,
+    "claude-opus-5-6": 600,
+    "claude-sonnet-5-6": 600,
+    "claude-haiku-5-5": 600,
+    "claude-opus-4-5": 600,
+    "kimi-k3.1-pro": 600,
+    "glm-5.3-flash": 600,
+    "glm-5.3": 600
+  }
+}

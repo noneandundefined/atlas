@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "properties": {
+    "text": {"type": "string", "enum": ["editorial", "materials", "education", "tasks", "schedules", "reports"]}
+  },
+  "required": ["text"],
+  "additionalProperties": false
+}

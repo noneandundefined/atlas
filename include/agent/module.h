@@ -46,6 +46,11 @@ struct agent_call_v1
     const char* initiator;
     const char* scope;
     uint32_t dry_run;
+    // Optional host projection for this tool. Borrowed UTF-8 on the same thread
+    // until run returns. NULL with size zero if absent. Never free it.
+    // Check struct_size before accessing this extension to v1.
+    const char* snapshot_json;
+    size_t snapshot_size;
 };
 
 // The static descriptor and SDK remain valid from init to shutdown. Lifecycle

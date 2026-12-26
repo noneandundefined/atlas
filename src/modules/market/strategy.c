@@ -210,11 +210,12 @@ static json_t* candidate(const struct indicators* a, const struct market_rules* 
     return out;
 }
 
-json_t* market_decide(const json_t* snapshot, const struct market_rules* rules, size_t count, bool historical)
+static json_t* trend_decision(const json_t* snapshot, const struct market_rules* rules,
+                              size_t count, bool historical, bool mark)
 {
     json_t* rows = json_object_get(snapshot, "candles");
     const char* reason = json_string_value(json_object_get(snapshot, "reason"));
-    if (!rules || !reason || count > json_array_size(rows) || count > 101 ||
+    if (!rules || !reason || count > json_array_size(rows) || count > 301 ||
         rules->fee_bps < 0 || rules->fee_bps > 1000 || rules->slippage_bps < 0 || rules->slippage_bps > 1000 ||
         rules->horizon < 1 || rules->horizon > 40 || rules->max_spread_bps < 0 || rules->max_funding_bps < 0)
     {
@@ -237,13 +238,13 @@ json_t* market_decide(const json_t* snapshot, const struct market_rules* rules, 
 
     json_t* volume = json_array_get(json_array_get(rows, count - 1), 5);
     json_t* metrics = json_object_get(snapshot, "metrics");
-    if (!json_is_integer(volume) || (!historical && !json_is_object(json_object_get(metrics, "liquidity"))))
+    if (!mark && (!json_is_integer(volume) || (!historical && !json_is_object(json_object_get(metrics, "liquidity")))))
     {
         return decision(rules, "insufficient_data", "unavailable", &a, historical);
     }
 
     const char* filter = historical ? NULL : blocked(metrics, a.close, rules);
-    if (filter || json_integer_value(volume) <= 0)
+    if (filter || (!mark && json_integer_value(volume) <= 0))
     {
         return decision(rules, "no_signal", filter ? filter : "volume", &a, historical);
     }
@@ -253,4 +254,14 @@ json_t* market_decide(const json_t* snapshot, const struct market_rules* rules, 
     }
 
     return candidate(&a, rules, historical);
+}
+
+json_t* market_decide(const json_t* snapshot, const struct market_rules* rules, size_t count, bool historical)
+{
+    return trend_decision(snapshot, rules, count, historical, false);
+}
+
+json_t* market_decide_mark(const json_t* snapshot, const struct market_rules* rules)
+{
+    return trend_decision(snapshot, rules, json_array_size(json_object_get(snapshot, "candles")), false, true);
 }

@@ -53,13 +53,32 @@ static const char* stage_code(json_t* config, const char* value)
     return NULL;
 }
 
+static bool writable(const struct office_client* client, const char* service)
+{
+    if (!client->writes || !client->direct)
+    {
+        return client->writes;
+    }
+
+    const char* flag = NULL;
+    if (!strcmp(service, "calendar"))
+    {
+        flag = getenv("ATLAS_CALENDAR_WRITES");
+    }
+    else if (!strcmp(service, "notion") || !strcmp(service, "github") || !strcmp(service, "trello"))
+    {
+        flag = getenv("ATLAS_BOARD_WRITES");
+    }
+    return flag && !strcmp(flag, "true");
+}
+
 // Consume path and body, including on an authorization failure.
 static json_t* exchange(struct office_client* client, const char* service, const char* method,
                         json_t* path, json_t* body, bool write)
 {
     const char* base = origin(service);
     bool get = !strcmp(method, "GET");
-    bool allowed = base && path && (get || body) && (!write || client->writes) &&
+    bool allowed = base && path && (get || body) && (!write || writable(client, service)) &&
                    json_is_object(json_object_get(client->settings, service)) && client->allowed(client->context, service, write);
     char* header = allowed && client->direct ? access_header("office", service, base) : NULL;
     json_t* url = NULL;
@@ -149,6 +168,11 @@ json_t* office_targets(struct office_client* client)
     const char* names[] = {"github", "notion", "trello", "calendar", NULL};
     for (int i = 0; result && client->writes && names[i]; i++)
     {
+        if (!writable(client, names[i]))
+        {
+            continue;
+        }
+
         json_t* value = target(client, names[i]);
         char* header = client->direct ? access_header("office", names[i], origin(names[i])) : NULL;
         if (value && (!client->direct || header) && json_object_set(result, names[i], value))
@@ -321,8 +345,13 @@ static json_t* alternate(struct office_client* client, json_t* item, json_t* des
         }
         else
         {
-            body = json_pack("{s:s,s:s,s:O,s:s}", "idList", json_text(cfg, "idea"), "name", field(item, 1),
-                             "desc", description, "due", field(item, 5));
+            body = json_pack("{s:s,s:s,s:O}", "idList", json_text(cfg, "idea"), "name", field(item, 1),
+                             "desc", description);
+            if (*field(item, 5) && json_object_set_new(body, "due", json_string(field(item, 5))))
+            {
+                json_decref(body);
+                return NULL;
+            }
         }
     }
     else if (!identifier(id))
@@ -388,7 +417,8 @@ json_t* office_item(struct office_client* client, json_t* item, bool create, con
     if (create)
     {
         description = json_sprintf("%s\n\nКритерии готовности — %s\nПриоритет — %s\nСрок — %s\n<!-- atlas:%" JSON_INTEGER_FORMAT " -->",
-                                   field(item, 2), field(item, 3), field(item, 4), field(item, 5), json_integer_value(json_object_get(item, "job_id")));
+                                   field(item, 2), field(item, 3), field(item, 4), *field(item, 5) ? field(item, 5) : "не задан",
+                                   json_integer_value(json_object_get(item, "job_id")));
         if (!description)
         {
             return NULL;

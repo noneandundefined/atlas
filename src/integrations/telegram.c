@@ -45,6 +45,40 @@ static enum telegram_result callback_event(json_t* query, json_t* message, json_
 
 static enum telegram_result message_event(json_t* message, json_t* event)
 {
+    // A forwarded post identifies its channel. Its body must never become owner input.
+    json_t* origin = json_object_get(message, "forward_origin");
+    const char* type = json_string_value(json_object_get(origin, "type"));
+    if (type && !strcmp(type, "channel"))
+    {
+        json_t* chat = json_object_get(origin, "chat");
+        const char* source = json_string_value(json_object_get(chat, "type"));
+        json_t* id = json_object_get(chat, "id");
+        if (!positive(message, "message_id") || !source || strcmp(source, "channel") ||
+            json_integer_value(id) >= 0)
+        {
+            return TELEGRAM_INVALID;
+        }
+
+        if (json_object_set_new(event, "kind", json_string("channel_info")) ||
+            json_object_set(event, "origin_channel_id", id))
+        {
+            return TELEGRAM_ERROR;
+        }
+
+        return TELEGRAM_ACCEPT;
+    }
+
+    // Hidden and chat origins carry no channel destination. Do not treat
+    // forwarded captions, attachments or command text as owner input.
+    if (origin && (!type || !strcmp(type, "hidden_user") || !strcmp(type, "chat")))
+    {
+        if (!positive(message, "message_id"))
+        {
+            return TELEGRAM_INVALID;
+        }
+        return json_object_set_new(event, "kind", json_string("channel_info")) ? TELEGRAM_ERROR : TELEGRAM_ACCEPT;
+    }
+
     const char* kind = NULL;
     json_t* file = NULL;
     const char* types[] = {"photo", "voice", "document"};

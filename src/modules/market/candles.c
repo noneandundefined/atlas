@@ -5,7 +5,7 @@
 
 enum
 {
-    MAX_ROWS = 101,
+    MAX_ROWS = 301,
     PRICE_SCALE = 8,
     MAX_CLOCK_SKEW_MS = 60000,
 };
@@ -26,10 +26,10 @@ static const char* string(const json_t* object, const char* key)
 
 // All incoming prices and quantities are decimal strings. The adapter only
 // accepts values representable as signed integers in units of 10^-8.
-static bool units(const json_t* field, int64_t* value)
+bool market_units(const json_t* field, int64_t* value)
 {
     const char* s = json_string_value(field);
-    if (!s || *s < '0' || *s > '9' || strlen(s) > 30)
+    if (!value || !s || *s < '0' || *s > '9' || strlen(s) > 30)
     {
         return false;
     }
@@ -88,7 +88,7 @@ static int64_t price_step(const json_t* product)
     json_array_foreach(json_object_get(product, "filters"), i, filter)
     {
         if (!strcmp(string(filter, "filterType"), "PRICE_FILTER") &&
-            (step || !units(json_object_get(filter, "tickSize"), &step) || !step))
+            (step || !market_units(json_object_get(filter, "tickSize"), &step) || !step))
         {
             return 0;
         }
@@ -111,9 +111,9 @@ static json_t* order_limits(const json_t* product)
         const char* type = string(filter, "filterType");
         if (!strcmp(type, "LOT_SIZE"))
         {
-            if (step || !units(json_object_get(filter, "stepSize"), &step) ||
-                !units(json_object_get(filter, "minQty"), &minimum) ||
-                !units(json_object_get(filter, "maxQty"), &maximum))
+            if (step || !market_units(json_object_get(filter, "stepSize"), &step) ||
+                !market_units(json_object_get(filter, "minQty"), &minimum) ||
+                !market_units(json_object_get(filter, "maxQty"), &maximum))
             {
                 return json_null();
             }
@@ -121,8 +121,8 @@ static json_t* order_limits(const json_t* product)
         else if (!strcmp(type, "MIN_NOTIONAL") || !strcmp(type, "NOTIONAL"))
         {
             int64_t lower;
-            if (!units(json_object_get(filter, "minNotional"), &lower) ||
-                (!strcmp(type, "NOTIONAL") && !units(json_object_get(filter, "maxNotional"), &cap)))
+            if (!market_units(json_object_get(filter, "minNotional"), &lower) ||
+                (!strcmp(type, "NOTIONAL") && !market_units(json_object_get(filter, "maxNotional"), &cap)))
             {
                 return json_null();
             }
@@ -144,7 +144,7 @@ static json_t* order_limits(const json_t* product)
 static bool price(const json_t* field, int64_t step, int64_t* ticks)
 {
     int64_t amount;
-    if (!units(field, &amount) || amount <= 0 || amount % step)
+    if (!market_units(field, &amount) || amount <= 0 || amount % step)
     {
         return false;
     }
@@ -158,7 +158,7 @@ static json_t* liquidity(const json_t* book, const char* symbol, int64_t step)
     if (strcmp(string(book, "symbol"), symbol) ||
         !price(json_object_get(book, "bidPrice"), step, &bid) ||
         !price(json_object_get(book, "askPrice"), step, &ask) || ask < bid ||
-        !units(json_object_get(book, "bidQty"), &bids) || !units(json_object_get(book, "askQty"), &asks) ||
+        !market_units(json_object_get(book, "bidQty"), &bids) || !market_units(json_object_get(book, "askQty"), &asks) ||
         !bids || !asks)
     {
         return json_null();
@@ -185,7 +185,7 @@ static bool parse_prices(json_t* row, int64_t step, struct candle* bar)
 
     json_t* volume = json_array_get(row, 5);
     bar->volume_known = !json_is_null(volume);
-    return !bar->volume_known || units(volume, &bar->volume);
+    return !bar->volume_known || market_units(volume, &bar->volume);
 }
 
 static int chronological(const void* a, const void* b)
@@ -205,7 +205,7 @@ struct series
     bool gap;
 };
 
-static bool normalize_rows(struct series* series, json_t* rows, int64_t width, int64_t clock, int64_t step)
+static bool normalize_rows(struct series* series, json_t* rows, int64_t width, int64_t clock, int64_t step, size_t columns)
 {
     if (!json_is_array(rows) || json_array_size(rows) > MAX_ROWS)
     {
@@ -217,7 +217,7 @@ static bool normalize_rows(struct series* series, json_t* rows, int64_t width, i
     {
         int64_t start = json_integer_value(json_array_get(row, 0));
         int64_t end = json_integer_value(json_array_get(row, 6));
-        if (json_array_size(row) != 12 || start <= 0 || start % width || start > clock ||
+        if (json_array_size(row) != columns || start <= 0 || start % width || start > clock ||
             end != start + width - 1)
         {
             return false;
@@ -306,6 +306,40 @@ static bool asset(const char* name)
     return *name && strlen(name) <= 16 && strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == strlen(name);
 }
 
+json_t* market_mark_series(json_t* rows, const char* interval, int64_t now_ms, int64_t step)
+{
+    int64_t width = interval ? duration_ms(interval) : 0;
+    struct series series = {0};
+    if (!width || step <= 0 || now_ms < 1000000000000LL || now_ms > 9999999999999LL ||
+        !normalize_rows(&series, rows, width, now_ms, step, 7))
+    {
+        return NULL;
+    }
+
+    int64_t last = series.count ? series.rows[series.count - 1].start + width - 1 : 0;
+    const char* reason = "ready";
+    if (series.gap)
+    {
+        reason = "gap";
+    }
+    else if (last && last != now_ms - now_ms % width - 1)
+    {
+        reason = "stale";
+    }
+    else if (series.count < 40)
+    {
+        reason = "warmup";
+    }
+
+    json_t* metrics = json_pack("{s:b,s:n,s:n,s:n}", "volume", series.has_volume, "liquidity", "open_interest", "funding");
+    json_t* parameters = json_pack("{s:i,s:s,s:I,s:i}", "version", 1, "interval", interval,
+                                   "width_ms", (json_int_t)width, "warmup", 40);
+    return json_pack("{s:o,s:o,s:o,s:s,s:I,s:o,s:i,s:i}",
+                     "metrics", metrics, "parameters", parameters, "candles", encode_rows(&series),
+                     "reason", reason, "observed_ms", (json_int_t)now_ms, "closed_ms", last ? json_integer(last) : json_null(),
+                     "duplicates", (int)series.duplicates, "incomplete", (int)series.incomplete);
+}
+
 json_t* market_normalize(const json_t* raw, const char* symbol, const char* interval,
                          bool demo, int64_t now_ms, size_t warmup)
 {
@@ -330,7 +364,7 @@ json_t* market_normalize(const json_t* raw, const char* symbol, const char* inte
     }
 
     struct series series = {0};
-    if (!normalize_rows(&series, json_object_get(raw, "bars"), width, clock, step))
+    if (!normalize_rows(&series, json_object_get(raw, "bars"), width, clock, step, 12))
     {
         return NULL;
     }

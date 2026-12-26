@@ -68,7 +68,12 @@ def fixtures():
     with ZipFile(macro, "w") as book:
         book.writestr("word/vbaProject.bin", b"fixture")
     csv = b"date,sum\n2026,1.0000\n"
-    return dict(report=pdf(), locked=pdf(1, True), scan=pdf(1, scanned=True), pages=pdf(21),
+    def expenses(start, end):
+        return f"Месяц,Расходы\nНоябрь,{start}\nДекабрь,{end}\n".encode()
+
+    return dict(rise=expenses(1000, 1250), fall=expenses(1000, 900), zero=expenses(0, 900),
+                spring="Месяц,Расходы\nМарт,100\nАпрель,110\nМай,150\n".encode(),
+                report=pdf(), locked=pdf(1, True), scan=pdf(1, scanned=True), pages=pdf(21),
                 excel=workbook(), doc=document.getvalue(), macro=macro.getvalue(), bad=b"%PDF-broken",
                 picture=picture.getvalue(), columns=csv, slow=csv, voice=speech("раз два три четыре пять"))
 

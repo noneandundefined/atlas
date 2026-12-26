@@ -9,9 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends libjansson-dev 
 
 FROM debian:trixie-slim AS emulator
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
-COPY deploy/emulator.py deploy/office_fixture.py deploy/channel_fixture.py deploy/market_fixture.py deploy/walt_fixture.py /
+COPY deploy/emulator.py deploy/office_fixture.py deploy/channel_fixture.py deploy/market_fixture.py deploy/walt_fixture.py deploy/research_fixture.py /
 COPY scripts/key.py /key.py
-RUN install -d -m 700 -o 65532 -g 65532 /vault
+COPY scripts/provision.py /provision.py
+RUN install -d -m 700 -o 65532 -g 65532 /vault /run/telegram /run/atlas-credentials /run/atlas-seal
 USER 65532:65532
 CMD ["python3", "-B", "/emulator.py"]
 
@@ -42,12 +43,12 @@ RUN apt-get update && xargs apt-get install -y --no-install-recommends </tmp/pac
 FROM runtime-base AS runtime
 COPY --from=builder /atlas/.deps/libchttpx/libchttpx.so /usr/local/lib/
 RUN ldconfig
-COPY --from=builder /atlas/build/gateway /atlas/build/worker /atlas/build/scheduler /atlas/build/trade-executor /usr/local/bin/
+COPY --from=builder /atlas/build/gateway /atlas/build/worker /atlas/build/scheduler /atlas/build/trade-executor /atlas/build/telegram-poll /usr/local/bin/
 WORKDIR /atlas
 COPY --from=voice /opt/atlas-voice /opt/atlas-voice
 COPY deploy/local-providers.json deploy/local-providers.json
 COPY deploy/materials.json deploy/office.json deploy/
-COPY scripts/materials.py scripts/layouts.py scripts/lessons.py scripts/media_sandbox.py scripts/feeds.py scripts/
+COPY scripts/materials.py scripts/comparisons.py scripts/layouts.py scripts/lessons.py scripts/media_sandbox.py scripts/feeds.py scripts/research.py scripts/
 COPY --from=builder /atlas/build/modules/ build/modules/
 COPY examples/policy.json examples/policy.json
 RUN install -d -m 700 -o 65532 -g 65532 /vault

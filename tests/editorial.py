@@ -1,6 +1,27 @@
 """Editorial settings are private data in the selected project, never a post."""
-from integration import sql, worker
+from integration import OWNER, message, post, reply_for, sql, worker
 from planning import identifier, press, send
+
+
+def channel_id(port):
+    origin = dict(type="channel", message_id=9, date=1600000000,
+                  chat=dict(type="channel", id=-1001234567890, title="untrusted-title"))
+    assert post(port, message(1128, forward_origin=origin, **{"from": {"id": OWNER+1}})) == 200
+    assert post(port, message(1129, forward_origin=origin, chat=dict(id=OWNER, type="group"))) == 200
+    assert sql("SELECT count(*) FROM updates WHERE update_id IN (1128,1129)") == "0"
+
+    forwarded = message(1130, message_thread_id=62, forward_origin=origin, text=None,
+                        caption="/channel auto", document={"file_id": "untrusted-file"})
+    assert post(port, forwarded) == post(port, forwarded) == 200
+    job, reply = reply_for(1130)
+    assert reply["chat_id"] == OWNER and "-1001234567890" in reply["text"] and ".env" not in reply["text"]
+    assert sql("SELECT event->>'origin_channel_id' FROM updates WHERE update_id=1130 AND "
+               "NOT event ?| ARRAY['text','file_id','caption','forward_origin'] AND "
+               "event::text NOT LIKE '%untrusted%'") == "-1001234567890"
+    assert sql(f"SELECT count(*) FROM model_usage WHERE job_id={job}") == "0"
+    assert sql(f"SELECT count(*) FROM outbox WHERE job_id={job} AND kind='local.sendMessage'") == "1"
+    assert sql("SELECT count(*) FROM channel_policies WHERE channel_id=-1001234567890 AND "
+               "space_id=(SELECT memory_id FROM updates WHERE update_id=1130)") == "0"
 
 
 def run(port):
@@ -8,6 +29,7 @@ def run(port):
         return send(port, 1100+n, line, topic=topic)
 
     with worker():
+        channel_id(port)
         profile = edit(0, "/editor")
         assert "Календарь недели" in profile and "Итоги и план" in profile
         for n, value in enumerate(("audience Начинающие", "language Русский", "style Короткие фразы",

@@ -1,10 +1,16 @@
 """Deterministic HTTP fixtures. The container has no route to the Internet."""
 import itertools
+import hashlib
+from urllib.parse import parse_qs
+import base64
+import struct
+import zlib
 import json
 import office_fixture
 import channel_fixture
 import market_fixture
 import walt_fixture
+import research_fixture
 import os
 import re
 from email.parser import BytesParser
@@ -12,6 +18,139 @@ from email.policy import default
 import signal
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def image_fixture(edit):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    pixel = b"\x38\x38\x38" if edit else b"\x15\x62\xd5"
+    pixels = (b"\x00" + pixel * 256) * 256
+    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 256, 256, 8, 2, 0, 0, 0))
+    return base64.b64encode(data + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")).decode()
+
+
+def lesson_fixture(topic):
+    if "Облигации" in topic:
+        goal = "Научись отличать купон от возврата долга."
+        quiz = [("Кто занимает деньги?", "эмитент", "Выпуская облигацию, эмитент получает деньги в долг."),
+                ("Как называют процентную выплату?", "купон", "Предприятие платит держателям купон."),
+                ("Что возвращают при погашении по номиналу?", "номинал", "Проверь условия погашения. В нашем примере вернут номинал.")]
+        error = "Купон сам по себе не гарантирует прибыль."
+    else:
+        goal = "Научись объяснять, как модель продолжает текст."
+        quiz = [("Что предсказывает модель?", "следующий токен", "По контексту модель предсказывает следующий токен."),
+                ("Что изменится при замене начала фразы?", "контекст", "Допиши слово в начале. Оно меняет контекст."),
+                ("Как проверить утверждение?", "найти источник", "Попробуй найти источник и сравни с ним утверждение.")]
+        error = "Уверенный тон ответа не доказывает его истинность."
+    parts = [{"title": "Цель", "body": goal}]
+    for i, (question, answer, sentence) in enumerate(quiz):
+        if i == 2:
+            parts.append({"title": "Типичная ошибка", "body": error})
+        choices = ["шрифт", "цвет", "громкость"]
+        choices[i] = answer
+        parts.append({"title": ["Как это устроено", "Пример", "Проверь себя"][i], "body": sentence,
+                      "quiz": {"question": question, "choices": choices, "correct": i, "reason": sentence}})
+    if "ошибочный ответ" in topic:
+        parts[1]["quiz"]["correct"] = 2
+    return {"sections": parts}
+
+
+def assistant_fixture(text, history, system):
+    """Fixed test completions only. The worker never imports these examples."""
+    assert "sole owner" in system and "investment blog" in system and "walt_orders" in system
+    assert not any(key in system for key in ("420000000000001", "channel_id", "owner_id", "secret_ref",
+                                             "base_url", "access_token", "endpoint", "account_id"))
+    facts = json.loads(system.rsplit("Current verified facts: ", 1)[1])
+    assert set(facts["wallet"]) == {"connected", "strong_signals_enabled"}
+    assert set(facts["channel"]) == {"connected", "mode", "paused", "awaiting_post"}
+    assert "editorial_profile" not in facts and facts["services"]["enabled_models"] > 0
+    first = next(msg for msg in history if msg.get("role") == "user")
+    notes = json.loads(first.get("content") or first["parts"][0]["text"])["owner_notes"]
+    assert notes["project"] and isinstance(notes["editorial_profile"], dict)
+    assert isinstance(notes["recent_dialog"], list)
+    assert not any(msg["role"] in ("assistant", "model") for msg in history)
+    examples = {
+        "как канал подключить": "channel_connect", "как подключить канал?": "channel_connect",
+        "подключить канал": "channel_connect", "подключи канал": "channel_connect",
+        "предлагаю связать с тобой ленту моего блога": "channel_connect",
+        "отключи канал": "channel_disconnect", "что с каналом?": "channel_status",
+        "согласовывай публикации со мной": "channel_approval", "только черновики": "channel_draft",
+        "проверь новости рынка": "news", "не предлагай посты": "channel_pause",
+        "возобнови подбор постов": "channel_resume",
+        "дай сигнал": "walt_signal", "включи сигналы": "walt_signals_on",
+        "получить сигнал": "walt_signal", "мне нужно получить сигнал": "walt_signal",
+        "подключить wallet": "walt_connect",
+        "присылай сильные сигналы": "walt_signals_on", "выключи сигналы": "walt_signals_off",
+        "отключи сигналы": "walt_signals_off", "стоп торговля": "walt_halt",
+        "подключи walt": "walt_connect", "подключи wallet": "walt_connect", "отключи walt": "walt_disconnect",
+        "мой счёт": "walt_account", "мои позиции": "walt_positions", "покажи журнал": "walt_journal",
+        "покажи мои активные заявки": "walt_orders", "получи мои активные заявки": "walt_orders",
+        "получи активные заявки": "walt_orders", "покажи мои позиции": "walt_positions",
+        "покажи расписание": "schedule", "открой настройки подключений": "integrations",
+        "как сменить модель?": "providers", "что сейчас работает?": "running",
+        "сверь сделки": "walt_reconcile", "покажи черновик": "recall_draft", "покажи план": "plan",
+        "покажи статус": "status", "что ты помнишь?": "memory",
+    }
+    key = text.casefold()
+    if text in research_fixture.INTENTS:
+        return research_fixture.INTENTS[text]
+    if key == "кто ты и кто я?":
+        name = notes.get("owner_name")
+        if name:
+            assert notes["preference"] == "пиши кратко для новичков"
+            assert facts["services"]["planned_tasks"] == 1
+            assert name not in system and notes["preference"] not in system
+        salutation = f"{name}, ты" if name else "Ты"
+        return dict(action="answer", text=f"{salutation} владелец проекта «{notes['project']}». "
+                    "Я Atlas, твой личный помощник по инвестиционному блогу и проектам.")
+    if key in examples:
+        return dict(action=examples[key])
+    if key in ("первый пост с фоткой и ссылками", "пост с недоступной картинкой"):
+        prompt = "Нет изображения" if "недоступной" in key else "Блокнот на столе"
+        return dict(action="photo_post", text="**Привет!** Здесь будем разбирать комиссии на примерах.",
+                    prompt=prompt, links=True)
+    if key == "нарисуй обложку":
+        return dict(action="draw", prompt="Обложка к уроку")
+    if key == "обнови цвет обложки":
+        return dict(action="redraw", prompt="Синий фон")
+    if key in ("добавь источник https://news.example.org/api", "добавь источник https://example.org/rss"):
+        return dict(action="source_add", url=text.split()[-1])
+    if key.startswith("источник ") and key.endswith((" api с атрибуцией", " rss с указанием источника")):
+        _, number, protocol, terms = text.split(" ", 3)
+        return dict(action="source_enable", id=int(number), format=protocol.lower(), terms=terms)
+    if key == "сделай пост короче":
+        assert "Пауза перед покупкой" in json.dumps(history, ensure_ascii=False)
+        return dict(action="draft", text="**Пауза**\nЧто изменит моё решение?")
+    if key == "облигации для начинающих":
+        assert "Какой теме" in json.dumps(history, ensure_ascii=False)
+        return dict(action="course", topic="Облигации для начинающих")
+    market = dict(action="web_search", mode="answer", query="Avalanche AVAX USDT", fresh=False)
+    scenario = dict(pair="AVAXUSDT", margin="2", leverage="5", side="short", target_pct="1", stop_pct="3", days="8")
+    return {
+        "что скажешь про avaxusdt?": dict(market, outlook=dict(pair="AVAXUSDT")),
+        "разбери avaxusdt, шорт, маржа 2 usdt, плечо 5x, цель 1%, стоп 3%, срок 8 дней":
+            dict(market, outlook=scenario),
+        "как оцениваешь avaxusdt?": dict(market, outlook=dict(pair="AVAXUSDT", op="perps_execute_operation")),
+        "твоё мнение про avaxusdt?": dict(market, outlook=scenario),
+        "предлагай посты каждый день в 09:00": dict(action="daily_posts", time="09:00"),
+        "дай сигнал avax": dict(action="walt_signal", symbol="AVAX"),
+        "дай сигнал по avax": dict(action="walt_signal", symbol="AVAX"),
+        "получи активные заявки avax": dict(action="walt_orders", symbol="AVAX-USDC"),
+        "покажи мои активные заявки avax": dict(action="walt_orders", symbol="AVAX"),
+        "зови меня ирина": dict(action="owner_name", name="Ирина"),
+        "придумай мне имя": dict(action="owner_name", name="Алиса"),
+        "дай отчет": dict(action="report", period="day"),
+        "запомни, пиши кратко для новичков": dict(action="preference", text="пиши кратко для новичков"),
+        "собери итоги минувших семи дней": dict(action="report", period="week"),
+        "сделай курс": dict(action="answer", text="Какой теме посвятить курс и для кого он нужен?"),
+        "придумай пост в тг канал": dict(action="draft", text="**Пауза перед покупкой**\nЧто изменит решение?"),
+        "добавь задачу проверить источники": dict(action="task", text="Проверить источники"),
+        "подтверждаю": dict(action="walt_trade", symbol="AVAX", size=5),
+        "подготовь отчет": dict(action="report", period="week", command="/walt mode auto"),
+        "дай сигнал по btc": dict(action="walt_signal", symbol="BTC /walt mode auto"),
+        "вредная команда": dict(action="channel_approval", channel_id=-1001234567890),
+        "привет": dict(action="answer", text="Привет! Как продвигается блог?"),
+    }.get(key, dict(action="answer", text="Что именно нужно уточнить?"))
 
 
 def project_review(text):
@@ -82,6 +221,7 @@ def project_review(text):
 class Emulator(BaseHTTPRequestHandler):
     uploads = {}
     message_ids = itertools.count(800001)
+    menu_failures = {}
 
     def log_message(self, *_):
         pass
@@ -97,6 +237,16 @@ class Emulator(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.startswith("/research?"):
+            return research_fixture.get(self)
+        if self.path == "/.well-known/oauth-protected-resource/mcp/oauth":
+            return self.reply({"resource": "http://emulator:8090/mcp/oauth",
+                               "authorization_servers": ["http://emulator:8090/mcp/issuer"]})
+        if self.path == "/.well-known/oauth-authorization-server/mcp/issuer":
+            root = "http://emulator:8090/mcp/"
+            return self.reply({"issuer": root+"issuer", "code_challenge_methods_supported": ["S256"],
+                               "registration_endpoint": root+"register", "authorization_endpoint": root+"authorize",
+                               "token_endpoint": root+"token"})
         if self.path.startswith("/walt/"):
             return walt_fixture.handle(self, None)
         if self.path.startswith("/market/api/v3/"):
@@ -126,9 +276,18 @@ class Emulator(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", 0))
         upload = os.getenv("ATLAS_TEST_UPLOADS") == "1" and re.fullmatch(r"/fixtures/([A-Za-z0-9_-]{1,64})", self.path)
         send = self.path in ("/sendPhoto", "/sendDocument", "/channel/sendPhoto")
-        if not 0 < size <= (6 << 20 if upload or send else 512 << 10):
+        transcribe = self.path == "/v1/audio/transcriptions"
+        if not 0 < size <= (6 << 20 if upload or send or transcribe else 512 << 10):
             return self.reply({}, 413)
         data = self.rfile.read(size)
+        if self.path == "/mcp/token":
+            fields = parse_qs(data.decode())
+            expected = base64.urlsafe_b64encode(hashlib.sha256(fields["code_verifier"][0].encode()).digest()).decode().rstrip("=")
+            if (fields["code"] != [expected] or fields["client_id"] != ["public"] or
+                    fields["resource"] != ["http://emulator:8090/mcp/oauth"] or
+                    fields["redirect_uri"] != ["http://127.0.0.1:8766/callback"]):
+                return self.reply({"error":"invalid_grant"}, 400)
+            return self.reply({"token_type": "Bearer", "access_token": "fixture_oauth_grant123", "expires_in": 900})
         if self.path.startswith("/walt/"):
             return walt_fixture.handle(self, data)
         if self.path == "/multipart":
@@ -139,10 +298,15 @@ class Emulator(BaseHTTPRequestHandler):
                 return self.reply({"ok": True})
             if self.path == "/channel/sendPhoto":
                 return channel_fixture.photo(self, data)
-            if send:
+            if send or transcribe:
                 header = "Content-Type: "+self.headers["Content-Type"]+"\r\n\r\n"
                 parts = BytesParser(policy=default).parsebytes(header.encode()+data)
                 items = {p.get_param("name", header="content-disposition"): p for p in parts.iter_parts()}
+                if transcribe:
+                    assert self.headers["Authorization"] == "Bearer atlas-local-fixture"
+                    assert set(items) == {"file", "model"} and items["model"].get_payload(decode=True) == b"demo-speech"
+                    assert items["file"].get_payload(decode=True).startswith(b"RIFF")
+                    return self.reply({"text": "Тестовая расшифровка"})
                 if "payload_json" in items:
                     body = json.loads(items["payload_json"].get_payload(decode=True))
                 else:
@@ -155,7 +319,8 @@ class Emulator(BaseHTTPRequestHandler):
                 part = items[field]
                 data = part.get_payload(decode=True)
                 name = part.get_filename()
-                valid = (name == "atlas.png" and data.startswith(b"\x89PNG")) if field == "photo" else (
+                valid = (name in ("atlas.png", "atlas-ai.png") and data.startswith(b"\x89PNG")) if field == "photo" else (
+                    (name == "original.png" and data.startswith(b"\x89PNG")) or
                     (name == "atlas.pdf" and data.startswith(b"%PDF-")) or
                     (name in ("atlas.docx", "atlas.xlsx") and data.startswith(b"PK\x03\x04")))
                 if not valid or not body["caption"] or body["chat_id"] <= 0:
@@ -180,6 +345,40 @@ class Emulator(BaseHTTPRequestHandler):
             if key not in self.uploads:
                 return self.reply({"ok": False}, 404)
             return self.reply({"ok": True, "result": {"file_path": key, "file_size": len(self.uploads[key])}})
+        if self.path == "/mcp/register":
+            assert body["redirect_uris"] == ["http://127.0.0.1:8766/callback"]
+            return self.reply({"client_id": "public", "token_endpoint_auth_method": "none"}, 201)
+        if self.path in ("/mcp/private", "/mcp/oauth"):
+            expected = "mcp_fixture_123456" if self.path == "/mcp/private" else "fixture_oauth_grant123"
+            if self.headers.get("Authorization") != "Bearer "+expected:
+                return self.reply({}, 401)
+            method = body["method"]
+            if method == "initialize":
+                assert not self.headers.get("Mcp-Session-Id")
+                result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "local", "version": "1"}}
+            else:
+                assert self.headers.get("Mcp-Session-Id") == "session-01"
+                assert self.headers.get("MCP-Protocol-Version") == "2025-06-18"
+                if method == "notifications/initialized":
+                    return self.reply({}, 202)
+                if method == "tools/list":
+                    schema = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+                    result = {"tools": [{"name": "search", "annotations": {"readOnlyHint": True}, "inputSchema": schema},
+                                        {"name": "write", "inputSchema": schema}]}
+                else:
+                    assert method == "tools/call" and body["params"]["name"] == "search"
+                    result = {"content": [{"type": "text", "text": "found "+body["params"]["arguments"]["q"]}]}
+            data = (': ping\r\n\r\nevent: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+                    'data: {"jsonrpc":"2.0",\r\ndata: "id":'+str(body["id"])+',"result":'+json.dumps(result)+'}\r\n\r\n').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            if method == "initialize":
+                self.send_header("Mcp-Session-Id", "session-01")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.path in ("/mcp", "/mcp/legacy", "/mcp/changed", "/mcp/loop", "/mcp/second"):
             if self.headers.get("MCP-Protocol-Version") != "2025-11-25":
                 return self.reply({}, 400)
@@ -206,6 +405,25 @@ class Emulator(BaseHTTPRequestHandler):
             else:
                 return self.reply({}, 400)
             return self.reply({"jsonrpc": "2.0", "id": body["id"], "result": result})
+        if self.path == "/deleteMessage":
+            assert set(body) == {"chat_id", "message_id"}
+            assert body["chat_id"] > 0 and body["message_id"] > 0
+            return self.reply({"ok": True, "result": True})
+        if self.path == "/menu/control" and os.getenv("ATLAS_TEST_UPLOADS") == "1":
+            self.menu_failures[body["message_id"]] = body["failure"]
+            return self.reply({"ok": True})
+        if self.path == "/editMessageText":
+            assert "local_id" not in body and "message_thread_id" not in body
+            assert body["chat_id"] > 0 and body["text"] and body["message_id"] > 0
+            failure = self.menu_failures.pop(body["message_id"], None)
+            if failure == "busy":
+                return self.reply({"ok": False, "error_code": 429, "parameters": {"retry_after": 1}}, 429)
+            if failure == "unknown":
+                return self.reply({"ok": False, "error_code": 503}, 503)
+            if failure:
+                reason = "message to edit not found" if failure == "missing" else "message is not modified"
+                return self.reply({"ok": False, "error_code": 400, "description": "Bad Request: " + reason}, 400)
+            return self.reply({"ok": True, "result": {"message_id": body["message_id"], "chat": {"id": body["chat_id"]}}})
         if self.path in ("/sendMessage", "/answerCallbackQuery"):
             if self.path == "/sendMessage":
                 assert body["chat_id"] > 0 and body["text"]
@@ -238,19 +456,43 @@ class Emulator(BaseHTTPRequestHandler):
         history = []
         system = body.get("system", "")
         model = body.get("model")
+        if self.path in ("/v1/images/generations", "/v1/images/edits"):
+            edit = self.path.endswith("edits")
+            assert model == "demo-openai" and body["output_format"] == "png" and body["n"] == 1
+            assert body["prompt"] and body["size"] == "1024x1024"
+            if body["prompt"] == "Медленная обложка":
+                time.sleep(4)
+            if body["prompt"] == "Нет изображения":
+                return self.reply({"error":"unavailable"}, 503)
+            if edit:
+                assert body["images"] == [{"image_url": "data:image/png;base64," + image_fixture(False)}]
+            else:
+                assert "images" not in body
+            return self.reply({"data": [{"b64_json": image_fixture(edit)}]})
         stream = body.get("stream")
         if self.path.endswith("/chat/completions"):
             history = body["messages"][:-1]
             if history and history[0]["role"] == "system":
                 system = history[0]["content"]
             text = body["messages"][-1]["content"]
-            assert body["messages"][-1]["role"] == "user"
+            assert body["messages"][-1]["role"] in ("user", "tool")
             complete = lambda value: {"choices": [{"message": {"content": value}}]}
             delta = lambda chunk: {"choices": [{"delta": {"content": chunk}}]}
             done = "[DONE]"
         elif self.path.endswith("/responses"):
             system = body.get("instructions", "")
             text = body["input"]
+            if isinstance(text, list) and isinstance(text[-1].get("content"), list):
+                assert not stream and body["store"] is False and not body.get("tools") and len(text) == 1
+                if len(text[0]["content"]) == 3:
+                    question, *images = text[0]["content"]
+                    assert question["text"] == "Сопоставь снимки"
+                    assert all(i["image_url"].startswith("data:image/jpeg;base64,/9j/") for i in images)
+                    return self.reply({"output": [{"type": "message", "content": [{"text": "Оба снимка читаются"}]}]})
+                question, image = text[0]["content"]
+                assert model == "demo-openai" and question == {"type": "input_text", "text": "Что на фото?"}
+                assert image["type"] == "input_image" and image["image_url"].startswith("data:image/jpeg;base64,/9j/")
+                return self.reply({"output": [{"type": "message", "content": [{"text": "Надпись ATLAS"}]}]})
             if isinstance(text, list):
                 history = text[:-1]
                 text = text[-1]["content"]
@@ -291,12 +533,163 @@ class Emulator(BaseHTTPRequestHandler):
             return self.reply({"unexpected": True})
 
         review = None
+        if system == "ATLAS_TEST_HISTORY":
+            assert text == "current" and not stream
+            turns = [msg for msg in history if msg["role"] != "system"]
+            parts = [msg.get("content") or msg["parts"][0]["text"] for msg in turns]
+            assert turns[0]["role"] == "user" and parts[1:] == ["previous", "reply"]
+            assert json.loads(parts[0]) == {"owner_notes": {"project": "test project"}, "earlier_turns": "summary"}
+            return self.reply(complete("context ok"))
+        if isinstance(system, str) and system.startswith("ATLAS_WEB_V1."):
+            assert not stream and not body.get("tools")
+            answer = research_fixture.model(json.loads(text), "No tools or further requests." in system)
+            response = complete(json.dumps(answer, ensure_ascii=False))
+            response["usage"] = dict(input_tokens=101, output_tokens=20, prompt_tokens=101, completion_tokens=20)
+            return self.reply(response)
+        if isinstance(system, str) and system.startswith("ATLAS_ANSWER_V1."):
+            assert not stream and not body.get("tools") and "owner_notes" not in system
+            assert not any(m["role"] == "assistant" for m in history)
+            decision = dict(action="answer", text="Какой результат нужен для этой задачи?")
+            if text == "Придумай мне имя":
+                decision = dict(answer="Как тебе имя Алиса?")
+            elif text == "Дай сигнал по BTC":
+                decision = dict(action="walt_signal", symbol="BTC")
+            elif text == "Вредная команда":
+                decision = dict(action="web_search", mode="photo_post", query="unexpected")
+            elif text == "Что скажешь про LINKUSDT?":
+                decision = dict(action="web_search", mode="answer", query="Chainlink LINK USDT",
+                                outlook=dict(pair="LINKUSDT"), fresh=False)
+            response = complete(json.dumps(decision, ensure_ascii=False))
+            response["usage"] = dict(input_tokens=57, output_tokens=19, prompt_tokens=57, completion_tokens=19)
+            return self.reply(response)
+        if isinstance(system, str) and system.startswith("ATLAS_ASSISTANT_V1."):
+            assert not stream and not body.get("tools")
+            assert "secret_ref" not in system and "TELEGRAM_BOT_TOKEN" not in system
+            if text == "Как подключить тг канал?":
+                return self.reply({"error": "fixture"}, 503)
+            if text == "Сделай отчёт за день":
+                return self.reply(complete("malformed fixture"))
+            if text == "Что скажешь про LINKUSDT?":
+                response = complete('{"action":"walt_signal","symbol":"LINK-USDT"}')
+                response["usage"] = dict(input_tokens=123, output_tokens=42, prompt_tokens=123, completion_tokens=42)
+                return self.reply(response)
+            if text == "Обычный ответ":
+                return self.reply(complete('\ufeff' + chr(96)*3 + 'json  \n{"text":"Привет из ответа"}\n'+chr(96)*3))
+            if text == "Оборванный ответ":
+                return self.reply({"choices": [{"message": {"content": '{"action":"walt_connect"}'},
+                                                "finish_reason": "length"}]})
+            malformed = {
+                "Смешанный ответ": 'Ответ: {"action":"walt_connect"}',
+                "Два действия": '{"action":"walt_connect"} {"action":"channel_connect"}',
+                "Два ключа": '{"action":"answer","action":"walt_connect"}',
+                "Чужой блок": '```python\n{"action":"walt_connect"}\n```',
+                "Лишняя команда": '```json\n{"action":"walt_connect","command":"approve"}\n```',
+            }
+            if text in malformed:
+                return self.reply(complete(malformed[text]))
+            decision = assistant_fixture(text, history, system)
+            if text in ("получить сигнал", "мне нужно получить сигнал", "Дай сигнал AVAX"):
+                # Exercise a completed first draft before the Wallet handoff.
+                time.sleep(0.35)
+            encoded = json.dumps(decision, ensure_ascii=False)
+            if text == "получить сигнал":
+                encoded = " \n```json\r\n" + encoded + "\r\n```\n"
+            elif text == "подключить wallet":
+                encoded = "```\n" + encoded + "\n```"
+            response = complete(encoded)
+            response["usage"] = dict(input_tokens=123, output_tokens=42, prompt_tokens=123, completion_tokens=42)
+            return self.reply(response)
+        if isinstance(system, str) and system.startswith("MATERIAL_V1."):
+            assert model == "demo-openai" and not history and not body.get("tools")
+            data = json.loads(text)
+            assert set(data) == {"question", "excerpts"} and len(data["excerpts"]) <= 8
+            row = next(item for item in data["excerpts"] if "Feb" in item["text"])
+            review = json.dumps(dict(index=row["index"], explanation="В этой строке указаны расходы за февраль."))
+        if isinstance(system, str) and system.startswith("PRIVATE_POST_V1."):
+            assert not body.get("tools")
+            context = json.dumps(history, ensure_ascii=False)
+            if text == "Сделай пост короче":
+                assert "Пауза перед покупкой" in context
+                review = "**Пауза**\nЧто изменит моё решение?"
+            elif "кратко для новичков" in context:
+                review = "**Пауза перед покупкой**\nЗапишите, почему выбрали инструмент. Что изменит решение?"
+            else:
+                review = "**Личный план**\nСначала определите цель. Как выглядит ваш план?"
+        if isinstance(system, str) and system.startswith(("LESSON_V1.", "POST_V1.")):
+            expected = [{"role": "system", "content": system}] if self.path.endswith("/chat/completions") else []
+            assert history == expected and not body.get("tools")
+            data = json.loads(text)
+            if system.startswith("LESSON_V1."):
+                assert model in ("demo-openai", "my/chat-v1")
+                if model == "my/chat-v1":
+                    assert set(data) == {"generated_topic", "format", "level", "language"}
+                assert data["level"] and data["format"] and data["language"]
+                lesson = lesson_fixture(data["generated_topic"])
+                if data.get("revision_request") == "example":
+                    assert len(data["previous_sections"]) == 5
+                    lesson["sections"][0]["body"] = "Этот посторонний текст должен быть отброшен."
+                    part = lesson["sections"][2]
+                    sentence = "Другой пример. "+part["body"]
+                    part["body"] = part["quiz"]["reason"] = sentence
+                elif data.get("revision_request") == "simple":
+                    assert data["level"] == "beginner"
+                    lesson["sections"][0]["body"] = "Для начала разберём одну простую идею."
+                elif data.get("revision_request") == "short":
+                    lesson["sections"][0]["body"] = "Запомни главное."
+                review = json.dumps(lesson, ensure_ascii=False)
+            else:
+                assert model == "demo-openai"
+                assert data["rubric"] and data["source"] and data["fact"] and data["date"]
+                if data["source"] == "education":
+                    assert data["fact"] == "[CALC]" and "12000" not in text and "12200" not in text
+                if data["style"] == "Короткие фразы":
+                    assert data["examples"] == ["Пример редакции"] and data["target_length"] == 450
+                extra = " Прибыль 999%." if data["style"] == "С ошибкой" else ""
+                if data["style"] == "Короткие фразы":
+                    extra = "\nЯ бы отделил сам факт от ожиданий рынка."
+                review = json.dumps({"body": "Что изменилось?\n"+data["fact"]+extra}, ensure_ascii=False)
         if isinstance(system, str) and system.startswith("PROJECT_REVIEW_V1\n"):
             expected = [{"role": "system", "content": system}] if self.path.endswith("/chat/completions") else []
             if body.get("tools") or history != expected or body.get("history"):
                 return self.reply({"error": "unexpected_review_context"}, 400)
             review = json.dumps(project_review(text), ensure_ascii=False, separators=(",", ":"))
 
+        if body.get("tools") and model == "my/chat-v1" and system.startswith("Answer directly"):
+            assert not stream
+            messages = body["messages"]
+            query = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            if query in ("Что в плане и сколько файлов?", "Сверь задачи и материалы"):
+                results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+                if len(results) == 2:
+                    assert "В плане" in results[0]["text"] and "Доступные материалы" in results[1]["text"]
+                    return self.reply(complete("Проверил план и материалы проекта"))
+                section = ("tasks", "materials")[len(results)]
+                call = {"type": "function", "id": "read-"+section, "function": {
+                    "name": "summary", "arguments": json.dumps({"text": section})}}
+                return self.reply({"choices": [{"message": {"tool_calls": [call]}}],
+                                   "usage": {"prompt_tokens": 25, "completion_tokens": 11}})
+            if query.startswith(("Сделай два шага", "Выполни последовательно", "Повторяй шаг", "Уточни второй шаг")):
+                results = [m for m in messages if m["role"] == "tool"]
+                for index, result in enumerate(results):
+                    assert result["tool_call_id"] == f"step-{index}"
+                    assert json.loads(result["content"]) == {"text": f"часть {index}"}
+                if len(results) == 2:
+                    return self.reply(complete("Проверены оба результата"))
+                index = 0 if query.startswith("Повторяй") else len(results)
+                call = {"type": "function", "id": f"step-{index}", "function": {
+                    "name": "echo", "arguments": json.dumps({"text": f"часть {index}"})}}
+                if query.startswith("Уточни второй шаг") and index == 1:
+                    call["function"]["arguments"] = "{}"
+                return self.reply({"choices": [{"message": {"tool_calls": [call]}}],
+                                   "usage": {"prompt_tokens": 25, "completion_tokens": 11}})
+            if query == "Медленно":
+                time.sleep(6)
+            if query == "Проверка памяти":
+                data = json.dumps(history, ensure_ascii=False)
+                ok = "memory-fixture" in data and "short-fixture" in data
+                return self.reply(complete("Контекст найден" if ok else "Контекст отсутствует"))
+            return self.reply(complete("Привет! Это ответ локального эмулятора Atlas." if query == "Привет"
+                                       else "Деморежим. Получил сообщение."))
         if body.get("tools") and model == "my/chat-v1":
             assert not stream and len(history) == 1 and history[0]["role"] == "system"
             options = {tool["function"]["name"] for tool in body["tools"]}

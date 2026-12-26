@@ -8,7 +8,7 @@ enum
 {
     PARTS = 10000,
     SPLIT = 40,
-    MAX_BARS = 101
+    MAX_BARS = 301
 };
 
 struct bar
@@ -340,37 +340,16 @@ static json_t* summary(const struct statistics* s, const struct bar* bars, size_
                      "execution", "delayed_limit_stop_first_v2", "metrics", metrics);
 }
 
-json_t* market_replay(const json_t* snapshot, const struct market_rules* rules)
+static bool run_period(const json_t* snapshot, const struct market_rules* rules, const struct bar* bars,
+                       size_t start, size_t count, struct statistics* stats, json_t* log)
 {
-    size_t count = json_array_size(json_object_get(snapshot, "candles"));
-    const char* reason = json_string_value(json_object_get(snapshot, "reason"));
-    if (!rules || !reason || strcmp(reason, "ready") || count < 60 || count > MAX_BARS ||
-        rules->delay_bars < 0 || rules->delay_bars > 5)
-    {
-        return NULL;
-    }
-
-    struct bar bars[MAX_BARS] = {0};
-    if (!load_bars(snapshot, bars, count))
-    {
-        return NULL;
-    }
-
-    json_t* log = json_array();
-    if (!log)
-    {
-        return NULL;
-    }
-
-    struct statistics stats = {0};
     int busy = -1;
-    for (size_t i = SPLIT; i < count; i++)
+    for (size_t i = start; i < count; i++)
     {
         json_t* d = market_decide(snapshot, rules, i + 1, true);
         if (!d)
         {
-            json_decref(log);
-            return NULL;
+            return false;
         }
 
         json_t* levels = json_object_get(d, "levels");
@@ -390,23 +369,93 @@ json_t* market_replay(const json_t* snapshot, const struct market_rules* rules)
             if (!fill)
             {
                 json_decref(d);
-                json_decref(log);
-                return NULL;
+                return false;
             }
 
-            record(&stats, fill, &busy);
+            record(stats, fill, &busy);
         }
 
-        json_t* row = json_pack("{s:i,s:O,s:O}", "index", (int)i, "decision", d,
-                                "execution", fill ? fill : json_null());
+        json_t* row = log ? json_pack("{s:i,s:O,s:O}", "index", (int)i, "decision", d,
+                                      "execution", fill ? fill : json_null())
+                          : NULL;
         json_decref(d);
         json_decref(fill);
-        if (!row || json_array_append_new(log, row))
+        if (log && (!row || json_array_append_new(log, row)))
         {
-            json_decref(log);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Bound both decisions and fills by the cut. Unfinished training positions
+// cannot close in validation or block its first signal.
+static json_t* validate_horizon(const json_t* snapshot, const struct market_rules* rules,
+                                const struct bar* bars, size_t count)
+{
+    size_t cut = SPLIT + (count - SPLIT) / 2;
+    struct market_rules shortened = *rules;
+    shortened.horizon /= 2;
+    struct statistics standard = {0};
+    struct statistics alternative = {0};
+    if (!run_period(snapshot, rules, bars, SPLIT, cut, &standard, NULL) ||
+        !run_period(snapshot, &shortened, bars, SPLIT, cut, &alternative, NULL))
+    {
+        return NULL;
+    }
+
+    bool comparable = standard.closed && alternative.closed;
+    bool change = comparable && alternative.net > standard.net;
+    const struct market_rules* chosen = change ? &shortened : rules;
+    struct statistics test = {0};
+    if (!run_period(snapshot, chosen, bars, cut, count, &test, NULL))
+    {
+        return NULL;
+    }
+
+    return json_pack("{s:i,s:i,s:i,s:b,s:I,s:I,s:i,s:i,s:i,s:i,s:I,s:I}",
+                     "start", (int)cut, "baseline", rules->horizon, "alternative", shortened.horizon,
+                     "compared", comparable, "baseline_ticks", (json_int_t)standard.net,
+                     "alternative_ticks", (json_int_t)alternative.net, "horizon", chosen->horizon,
+                     "closed", test.closed, "wins", test.wins, "open", test.open,
+                     "net_ticks", (json_int_t)test.net, "drawdown", (json_int_t)test.drawdown);
+}
+
+json_t* market_replay(const json_t* snapshot, const struct market_rules* rules)
+{
+    size_t count = json_array_size(json_object_get(snapshot, "candles"));
+    const char* reason = json_string_value(json_object_get(snapshot, "reason"));
+    if (!rules || !reason || strcmp(reason, "ready") || count < 60 || count > MAX_BARS ||
+        rules->delay_bars < 0 || rules->delay_bars > 5)
+    {
+        return NULL;
+    }
+
+    struct bar bars[MAX_BARS] = {0};
+    if (!load_bars(snapshot, bars, count))
+    {
+        return NULL;
+    }
+
+    struct statistics stats = {0};
+    json_t* log = json_array();
+    if (!log || !run_period(snapshot, rules, bars, SPLIT, count, &stats, log))
+    {
+        json_decref(log);
+        return NULL;
+    }
+
+    json_t* result = summary(&stats, bars, count, rules, log);
+    if (result && count >= 200 && rules->horizon >= 2)
+    {
+        json_t* validation = validate_horizon(snapshot, rules, bars, count);
+        if (!validation || json_object_set_new(result, "validation", validation))
+        {
+            json_decref(result);
             return NULL;
         }
     }
 
-    return summary(&stats, bars, count, rules, log);
+    return result;
 }

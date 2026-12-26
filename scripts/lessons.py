@@ -128,6 +128,8 @@ def quiz_line(question, i):
 def sources(v):
     en = v["language"] == "en"
     lines = [] if "reading" in v else ["Source · Worked example" if en else "Источник · Учебный расчёт Atlas"]
+    if "generated_topic" in v:
+        lines = ["AI draft · Check the facts" if en else "Черновик ИИ · проверь факты"]
     if "excerpt" in v:
         item = v["excerpt"]
         lines.append(f"#{item['ref']} · {item['source']}" + ("" if "reading" in v else " · "+item["quote"]))
@@ -336,6 +338,8 @@ def valid_lesson(v):
     sections = v.get("data", {}).get("sections", [])
     if not sections or not all(item.get("title") and item.get("body") for item in sections):
         return False
+    if "generated_topic" in v:
+        return len(sections) == 5 and all("quiz" in sections[i] for i in (1, 2, 4))
     if "reading" in v:
         return bool(v.get("excerpt", {}).get("quote", "").strip())
     figures = sections[0].get("figures", {})
@@ -350,11 +354,25 @@ def valid_lesson(v):
             and gross == sell-buy and fees == first+second and net == gross-fees)
 
 
+def generated(v):
+    topic = v["generated_topic"]
+    pages, questions = [], []
+    for i, section in enumerate(v["data"]["sections"], 1):
+        pages.append((section["title"], topic, str(i), [section["body"]]))
+        if "quiz" in section:
+            quiz = section["quiz"]
+            questions.append((quiz["question"], quiz["choices"], quiz["correct"], quiz["reason"]))
+    return pages, questions, [], topic
+
+
 def render(v, command):
     if not valid_lesson(v):
         return {"text": "Расчёт или источник не прошёл проверку. Повтори /study."}
     try:
-        pages, quiz, diagram, intro = reading(v) if "reading" in v else commissions(v)
+        if "generated_topic" in v:
+            pages, quiz, diagram, intro = generated(v)
+        else:
+            pages, quiz, diagram, intro = reading(v) if "reading" in v else commissions(v)
         if v["format"] in ("pdf", "cards"):
             return document(v, pages, quiz, diagram, command)
         return {"text": view(v, pages, quiz, intro), "material": {}}

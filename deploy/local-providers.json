@@ -2,7 +2,10 @@
   {
     "name": "OpenAI",
     "base_url": "https://api.openai.com/v1",
-    "protocol": "responses"
+    "protocol": "responses",
+    "image_model": "demo-openai",
+    "vision": true,
+    "speech_model": "demo-speech"
   },
   {
     "name": "DeepSeek",
@@ -13,5 +16,14 @@
     "name": "Gemini",
     "base_url": "https://generativelanguage.googleapis.com/v1beta",
     "protocol": "gemini"
+  },
+  {
+    "name": "Tooken Club",
+    "base_url": "https://tooken.club/v1",
+    "protocol": "chat_completions",
+    "auth": "bearer",
+    "image_model": "gpt-image-2.5-sunburst",
+    "max_tokens": 4096,
+    "stream": false
   }
 ]

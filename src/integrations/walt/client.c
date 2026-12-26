@@ -1,4 +1,6 @@
 #include "integrations/walt/client.h"
+#include "integrations/walt/signal.h"
+#include "modules/market/candles.h"
 
 #include <string.h>
 
@@ -34,6 +36,7 @@ static json_t* rpc(struct walt_client* c, const char* method, json_t* params)
     struct http_request request = {
         .url = c->endpoint,
         .mcp = true,
+        .mcp_version = c->protocol_version,
         .body = body,
         .authorization = json_string_value(header),
         .extra_header = json_string_value(session),
@@ -60,6 +63,10 @@ done:
 
 static bool discover_tools(struct walt_client* c)
 {
+    c->login_stage = "initialize";
+    c->protocol_version = "2025-11-25";
+    c->ready_to_trade = false;
+    c->autonomous = c->fixture && c->allow_auto;
     json_decref(c->catalog);
     c->catalog = json_object();
     c->session[0] = 0;
@@ -68,7 +75,16 @@ static bool discover_tools(struct walt_client* c)
                                "capabilities", "clientInfo", "name", "Atlas", "version", "1.0");
     json_t* init = rpc(c, "initialize", params);
     json_decref(params);
-    bool ok = c->catalog && !strcmp(text(init, "protocolVersion"), "2025-11-25") &&
+    const char* version = text(init, "protocolVersion");
+    if (!strcmp(version, "2025-06-18"))
+    {
+        c->protocol_version = "2025-06-18";
+    }
+    else if (!strcmp(version, "2025-03-26"))
+    {
+        c->protocol_version = "2025-03-26";
+    }
+    bool ok = c->catalog && !strcmp(version, c->protocol_version) &&
               json_is_object(json_object_get(json_object_get(init, "capabilities"), "tools"));
     json_decref(init);
     if (!ok)
@@ -82,6 +98,7 @@ static bool discover_tools(struct walt_client* c)
         json_decref(params);
         return false;
     }
+    c->login_stage = "catalog";
     for (int page = 0; page < 8; page++)
     {
         json_t* result = rpc(c, "tools/list", params);
@@ -94,6 +111,14 @@ static bool discover_tools(struct walt_client* c)
         {
             const char* name = text(tool, "name");
             json_t* schema = json_object_get(tool, "inputSchema");
+            // A free-form tool instruction cannot be proved to permit a
+            // standing approval. Require a manual review when it is present.
+            if ((!strcmp(name, "perps_prepare_order_place") || !strcmp(name, "perps_execute_operation")) &&
+                (json_object_get(tool, "description") || json_object_get(tool, "annotations") ||
+                 json_object_get(tool, "_meta") || json_object_get(tool, "requiresConfirmation")))
+            {
+                c->autonomous = false;
+            }
             if (!*name || json_object_get(c->catalog, name) || strcmp(text(schema, "type"), "object") ||
                 json_object_set(c->catalog, name, schema))
             {
@@ -144,6 +169,7 @@ static bool compatible(json_t* schema, json_t* args)
         const char* type = text(spec, "type");
         bool valid = (!strcmp(type, "object") && json_is_object(value)) ||
                      (!strcmp(type, "string") && json_is_string(value)) ||
+                     (!strcmp(type, "array") && !strcmp(name, "statuses") && json_is_array(value)) ||
                      ((!strcmp(type, "integer") || !strcmp(type, "number")) && json_is_integer(value));
         if (!valid)
         {
@@ -211,7 +237,8 @@ static bool readiness(struct walt_client* c, json_t* item)
         return false;
     }
     json_t* issues = json_object_get(item, "issues");
-    if (!json_is_array(issues))
+    json_t* ready = json_object_get(item, "ready");
+    if (!json_is_array(issues) || (ready && !json_is_boolean(ready)))
     {
         c->incompatible = true;
         return false;
@@ -221,13 +248,19 @@ static bool readiness(struct walt_client* c, json_t* item)
     json_array_foreach(issues, i, issue)
     {
         const char* code = json_is_string(issue) ? json_string_value(issue) : text(issue, "code");
+        if (!*code)
+        {
+            c->incompatible = true;
+            return false;
+        }
         if (strstr(code, "region") || strstr(code, "jurisdiction"))
         {
             c->restricted = true;
             return false;
         }
-        if (!strcmp(code, "mcp.forbidden_scope") && c->trading)
+        if (!strcmp(code, "invalid_token") || (!strcmp(code, "mcp.forbidden_scope") && c->trading))
         {
+            c->login_stage = "scope";
             c->revoked = true;
             return false;
         }
@@ -370,12 +403,55 @@ static json_t* position_rows(json_t* data, const char* const names[])
     return out;
 }
 
+// Do not infer the base lot from a price tick, the maintenance rate from
+// leverage or a margin floor from a notional. Keep the units distinct.
+static bool contract_limits(json_t* entry)
+{
+    static const char* const names[][4] = {
+        {"min_size", "minSize", "min_base_amount", "minBaseAmount"},
+        {"step_size", "stepSize", "base_amount_step", "baseAmountStep"},
+        {"min_notional", "minNotional", "min_notional_quote", "minNotionalQuote"},
+        {"min_margin_quote", "minMarginQuote", "min_margin", "minMargin"},
+        {"max_leverage", "maxLeverage"},
+        {"maintenance_margin_rate", "maintenanceMarginRate"},
+        {"tick_size", "tickSize"},
+        {"taker_fee_rate", "takerFeeRate"},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        const char* key = names[i][0];
+        int64_t previous = -1;
+        for (size_t j = 0; j < 4 && names[i][j]; j++)
+        {
+            json_t* raw = json_object_get(entry, names[i][j]);
+            if (!raw || json_is_null(raw))
+            {
+                continue;
+            }
+            json_t* number = json_is_integer(raw) ? json_sprintf("%lld", (long long)json_integer_value(raw)) : json_incref(raw);
+            int64_t units;
+            bool ok = market_units(number, &units) && (units || !strcmp(key, "taker_fee_rate")) &&
+                      (previous < 0 || units == previous) &&
+                      (strcmp(key, "maintenance_margin_rate") || units < 100000000) &&
+                      (strcmp(key, "max_leverage") || units >= 100000000) &&
+                      !json_object_set(entry, key, number);
+            json_decref(number);
+            if (!ok)
+            {
+                return false;
+            }
+            previous = units;
+        }
+    }
+    return true;
+}
+
 static json_t* project(json_t* ready, json_t* balance, json_t* contracts, json_t* selected,
                        json_t* rate, json_t* orders, json_t* positions, json_t* results)
 {
     const char* accounts[] = {"type", "asset", "currency", "available", "available_balance", "balance", NULL};
     const char* specs[] = {"contract_id", "id", "contract_name", "name", "max_leverage", "min_margin_quote",
-                           "min_margin", "tick_size", "taker_fee_rate", NULL};
+                           "min_size", "step_size", "min_notional", "maintenance_margin_rate", "tick_size", "taker_fee_rate", NULL};
     const char* prices[] = {"contract_id", "contractId", "price", "rate", "mark_price", "timestamp", "timestamp_ms", NULL};
     const char* fills[] = {"order_id", "position_id", "contract_id", "status", "filled_price",
                            "filled_base_amount", "total_fee_charged", "pnl_quote", NULL};
@@ -392,20 +468,276 @@ static json_t* project(json_t* ready, json_t* balance, json_t* contracts, json_t
                      "results", fields(results, totals));
 }
 
-static json_t* read_once(struct walt_client* c, const char* symbol)
+static json_t* check_readiness(struct walt_client* c, json_t* empty)
 {
     c->incompatible = false;
-    if (!walt_authorize(c) || !discover_tools(c))
+    c->ready_to_trade = false;
+    if (!empty || !walt_authorize(c) || !discover_tools(c))
     {
         return NULL;
     }
 
-    json_t* empty = json_object();
+    c->login_stage = "guide";
     json_t* guide = call(c, "perps_guide", empty);
     bool instructed = json_object_size(guide) || json_string_length(guide);
-    json_t* ready = instructed ? call(c, "perps_readiness", empty) : NULL;
+    // Walt's standard guide requires confirmation. Accept a machine-readable
+    // opt-in only when there are no other instructions to interpret.
+    c->autonomous = c->autonomous && json_object_size(guide) == 2 &&
+                    json_is_true(json_object_get(guide, "autonomousExecutionAllowed")) &&
+                    json_is_false(json_object_get(guide, "requiresUserConfirmation"));
     json_decref(guide);
-    json_t* balance = readiness(c, ready) ? call(c, "balance_get", empty) : NULL;
+    if (!instructed)
+    {
+        return NULL;
+    }
+
+    c->login_stage = "readiness";
+    json_t* ready = call(c, "perps_readiness", empty);
+    if (!readiness(c, ready))
+    {
+        json_decref(ready);
+        return NULL;
+    }
+
+    c->ready_to_trade = c->allow_trading && c->trading && json_is_true(json_object_get(ready, "ready")) &&
+                        !json_array_size(json_object_get(ready, "issues")) &&
+                        json_is_object(json_object_get(c->catalog, "perps_prepare_order_place")) &&
+                        json_is_object(json_object_get(c->catalog, "perps_execute_operation"));
+    return ready;
+}
+
+bool walt_verify_access(struct walt_client* c)
+{
+    json_t* empty = json_object();
+    c->lost_session = false;
+    json_t* ready = check_readiness(c, empty);
+    if (!ready && c->lost_session && c->authorized && !c->revoked && !c->restricted)
+    {
+        // Only repeat MCP reads. Never exchange an authorization code twice.
+        c->lost_session = false;
+        ready = check_readiness(c, empty);
+    }
+
+    // A verified account may be temporarily unable to place orders. Every
+    // preparation and execution still requires a positive trade_grant().
+    bool verified = ready && (!c->trading || c->allow_trading) && !c->incompatible &&
+                    c->authorized && !c->revoked && !c->restricted && c->expiry > time(NULL);
+    if (verified)
+    {
+        c->login_stage = c->trading && !c->ready_to_trade ? "limited" : "connected";
+    }
+    else if (c->restricted)
+    {
+        c->login_stage = "restricted";
+    }
+    else if (c->authorized && c->revoked)
+    {
+        c->login_stage = "scope";
+    }
+    json_decref(ready);
+    json_decref(empty);
+    return verified;
+}
+
+json_t* walt_candles(struct walt_client* c, json_t* arguments)
+{
+    return call(c, "perps_candles", arguments);
+}
+
+static json_t* signal_once(struct walt_client* c, const json_t* plan)
+{
+    json_t* empty = json_object();
+    json_t* ready = check_readiness(c, empty);
+    json_t* overview = ready ? call(c, "perps_market_overview", empty) : NULL;
+    json_t* contracts = overview ? list(c, "perps_list_contracts", "contracts", empty) : NULL;
+    json_t* result = contracts ? walt_select_signal(c, plan, contracts, overview) : NULL;
+    json_decref(contracts);
+    json_decref(overview);
+    json_decref(ready);
+    json_decref(empty);
+    return result;
+}
+
+json_t* walt_signal(struct walt_client* c, const json_t* plan)
+{
+    c->lost_session = false;
+    json_t* result = signal_once(c, plan);
+    if (!result && c->lost_session && !c->revoked && !c->restricted)
+    {
+        c->lost_session = false;
+        result = signal_once(c, plan);
+    }
+    return result;
+}
+
+// Walt reports pending, processing and processed as in flight. A partial
+// fill is final. SL and TP belong to positions until they actually fill.
+static bool active_orders(json_t* output, json_t* records, json_t* contract, json_t* latest)
+{
+    const char* attributes[] = {"order_id", "category", "status", "side", "type", "price", "base_amount",
+                                "filled_base_amount", "filled_price", "leverage", "margin", "margin_quote", NULL};
+    json_t* id = first(contract, "contract_id", "id");
+    json_t* name = first(contract, "contract_name", "name");
+    size_t i;
+    json_t* order;
+    // Status changes can move a record across a cursor boundary. Only
+    // count its last observed state, including a terminal state.
+    json_array_foreach(records, i, order)
+    {
+        const char* key = text(order, "order_id");
+        if (*key && (strlen(key) > 128 || json_object_set(latest, key, order)))
+        {
+            return false;
+        }
+    }
+
+    json_array_foreach(records, i, order)
+    {
+        const char* key = text(order, "order_id");
+        if (*key && json_object_get(latest, key) != order)
+        {
+            continue;
+        }
+        const char* status = text(order, "status");
+        if (!strcmp(status, "filled") || !strcmp(status, "partially_filled") ||
+            !strcmp(status, "failed") || !strcmp(status, "canceled"))
+        {
+            continue;
+        }
+        json_t* reported = first(order, "contract_id", "contractId");
+        json_t* symbol = json_object_get(order, "contract_name");
+        if ((strcmp(status, "pending") && strcmp(status, "processing") && strcmp(status, "processed")) ||
+            (reported && !json_equal(reported, id)) || (symbol && !json_equal(symbol, name)) ||
+            json_array_size(output) >= 1024)
+        {
+            return false;
+        }
+        json_t* item = fields(order, attributes);
+        bool ok = item && !json_object_set(item, "contract_id", id) && !json_object_set(item, "contract_name", name) &&
+                  !json_array_append(output, item);
+        json_decref(item);
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool orders_for_contract(struct walt_client* c, json_t* output, json_t* contract)
+{
+    json_t* schema = json_object_get(c->catalog, "perps_list_orders");
+    json_t* properties = json_object_get(schema, "properties");
+    json_t* filter = contract_args(c, "perps_list_orders", contract);
+    if (!filter)
+    {
+        return false;
+    }
+    if (!strcmp(text(json_object_get(properties, "statuses"), "type"), "array") &&
+        json_object_set_new(filter, "statuses", json_pack("[s,s,s]", "pending", "processing", "processed")))
+    {
+        json_decref(filter);
+        return false;
+    }
+
+    json_t* orders = list(c, "perps_list_orders", "orders", filter);
+    json_decref(filter);
+    json_t* latest = json_object();
+    bool ok = orders && latest && active_orders(output, orders, contract, latest);
+    json_decref(latest);
+    if (orders && !ok)
+    {
+        c->incompatible = true;
+    }
+    json_decref(orders);
+    return ok;
+}
+
+static json_t* orders_once(struct walt_client* c, const char* symbol)
+{
+    json_t* empty = json_object();
+    json_t* ready = check_readiness(c, empty);
+    json_t* contracts = ready ? list(c, "perps_list_contracts", "contracts", empty) : NULL;
+    json_decref(ready);
+    json_decref(empty);
+    if (!contracts)
+    {
+        return NULL;
+    }
+
+    // perps_list_orders is scoped to one contract. Bound the number of
+    // independent calls instead of silently checking only the first page.
+    enum
+    {
+        MAX_ORDER_MARKETS = 12
+    };
+
+    if (!*symbol && json_array_size(contracts) > MAX_ORDER_MARKETS)
+    {
+        json_decref(contracts);
+        return json_pack("{s:s}", "error", "symbol_required");
+    }
+
+    json_t* answer = NULL;
+    json_t* orders = json_array();
+    json_t* markets = json_array();
+    if (!orders || !markets)
+    {
+        goto done;
+    }
+    json_t* contract;
+    size_t i;
+    json_array_foreach(contracts, i, contract)
+    {
+        json_t* name = first(contract, "contract_name", "name");
+        json_t* id = first(contract, "contract_id", "id");
+        if (!json_string_length(name) || json_string_length(name) > 64 ||
+            (!json_is_integer(id) && !json_string_length(id)) || json_string_length(id) > 128)
+        {
+            c->incompatible = true;
+            goto done;
+        }
+        if (*symbol && strcmp(symbol, json_string_value(name)))
+        {
+            continue;
+        }
+        if ((*symbol && json_array_size(markets)) ||
+            json_array_append_new(markets, json_pack("{s:O,s:O}", "contract_name", name, "contract_id", id)) ||
+            !orders_for_contract(c, orders, contract))
+        {
+            goto done;
+        }
+    }
+    if (!json_array_size(markets))
+    {
+        c->incompatible = true;
+        goto done;
+    }
+    answer = json_pack("{s:{s:O,s:O},s:b}", "snapshot", "orders", orders, "contracts", markets, "trade", c->trading);
+done:
+    json_decref(markets);
+    json_decref(orders);
+    json_decref(contracts);
+    return answer;
+}
+
+json_t* walt_orders(struct walt_client* c, const char* symbol)
+{
+    c->lost_session = false;
+    json_t* result = orders_once(c, symbol);
+    if (!result && c->lost_session && !c->revoked && !c->restricted)
+    {
+        c->lost_session = false;
+        result = orders_once(c, symbol);
+    }
+    return result;
+}
+
+static json_t* read_once(struct walt_client* c, const char* symbol)
+{
+    json_t* empty = json_object();
+    json_t* ready = check_readiness(c, empty);
+    json_t* balance = ready ? call(c, "balance_get", empty) : NULL;
     json_t* contracts = balance ? list(c, "perps_list_contracts", "contracts", empty) : NULL;
     json_object_clear(empty);
 
@@ -414,6 +746,11 @@ static json_t* read_once(struct walt_client* c, const char* symbol)
     json_t* contract;
     json_array_foreach(contracts, i, contract)
     {
+        if (!contract_limits(contract))
+        {
+            selected = NULL;
+            break;
+        }
         const char* name = text(contract, "contract_name");
         if (!*name)
         {
@@ -476,15 +813,17 @@ json_t* walt_read(struct walt_client* c, const char* symbol)
     return result;
 }
 
-static bool demo_grant(struct walt_client* c)
+static bool trade_grant(struct walt_client* c)
 {
-    return c->fixture && c->authorized && c->trading && !c->revoked && !c->restricted;
+    return c->allow_trading && c->ready_to_trade && c->authorized && c->trading &&
+           !c->revoked && !c->restricted && !c->incompatible && !c->lost_session && c->expiry > time(NULL);
 }
 
 json_t* walt_prepare(struct walt_client* c, json_t* arguments)
 {
-    if (!demo_grant(c))
+    if (!trade_grant(c))
     {
+        c->incompatible = true;
         return NULL;
     }
 
@@ -497,7 +836,7 @@ json_t* walt_prepare(struct walt_client* c, json_t* arguments)
 
 json_t* walt_inspect(struct walt_client* c)
 {
-    if (!demo_grant(c) || !*text(c->prepared, "intentId"))
+    if (!trade_grant(c) || !*text(c->prepared, "intentId"))
     {
         return NULL;
     }
@@ -513,10 +852,13 @@ json_t* walt_inspect(struct walt_client* c)
     return response;
 }
 
-static json_t* execution_args(struct walt_client* c)
+static json_t* execution_args(struct walt_client* c, bool automatic)
 {
-    if (!demo_grant(c) || !c->preview_job || !*text(c->prepared, "confirmationToken") ||
-        json_object_get(c->prepared, "requiresConfirmation"))
+    struct timespec now;
+    if (!trade_grant(c) || !c->preview_job || !*text(c->prepared, "confirmationToken") ||
+        json_is_true(json_object_get(c->prepared, "requiresConfirmation")) ||
+        (automatic && (!c->allow_auto || !c->autonomous || !c->prepared_auto)) ||
+        clock_gettime(CLOCK_REALTIME, &now) || c->preview_until <= (json_int_t)now.tv_sec * 1000 + now.tv_nsec / 1000000)
     {
         return NULL;
     }
@@ -525,26 +867,57 @@ static json_t* execution_args(struct walt_client* c)
                      "confirmationToken", json_object_get(c->prepared, "confirmationToken"));
 }
 
-bool walt_executable(struct walt_client* c)
+bool walt_executable(struct walt_client* c, bool automatic)
 {
-    json_t* args = execution_args(c);
-    bool ok = compatible(json_object_get(c->catalog, "perps_execute_operation"), args);
+    json_t* args = execution_args(c, automatic);
+    json_t* summary = json_object_get(c->prepared, "summary");
+    const char* prepare = json_object_get(summary, "positionId") ? "perps_prepare_auto_close_set" : "perps_prepare_order_place";
+    bool ok = compatible(json_object_get(c->catalog, prepare), summary) &&
+              compatible(json_object_get(c->catalog, "perps_execute_operation"), args);
     json_decref(args);
     return ok;
 }
 
-void walt_execute(struct walt_client* c)
+static json_t* order_id(json_t* response)
 {
-    json_t* args = execution_args(c);
+    json_t* id = first(response, "order_id", "orderId");
+    json_t* nested = json_object_get(response, "order");
+    if (!id)
+    {
+        id = first(nested, "order_id", "orderId");
+    }
+    if (json_is_integer(id) && json_integer_value(id) > 0)
+    {
+        return json_sprintf("%lld", (long long)json_integer_value(id));
+    }
+
+    const char* value = json_string_value(id);
+    if (value && *value && json_string_length(id) <= 128 &&
+        strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:") == json_string_length(id))
+    {
+        return json_incref(id);
+    }
+    return NULL;
+}
+
+json_t* walt_execute(struct walt_client* c, bool automatic)
+{
+    json_t* args = walt_executable(c, automatic) ? execution_args(c, automatic) : NULL;
     json_decref(c->prepared);
     c->prepared = NULL;
     c->preview_job = 0;
+    c->preview_until = 0;
+    c->prepared_auto = false;
 
     // A transport acknowledgement is not proof of a fill. Only the subsequent
     // order and position reads settle the durable intent. Never retry this RPC.
-    if (args)
+    if (!args)
     {
-        json_decref(call(c, "perps_execute_operation", args));
-        json_decref(args);
+        return NULL;
     }
+    json_t* response = call(c, "perps_execute_operation", args);
+    json_decref(args);
+    json_t* id = order_id(response);
+    json_decref(response);
+    return id;
 }

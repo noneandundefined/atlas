@@ -67,9 +67,13 @@ bool atlas_config_load(struct atlas_config* config)
     bool remote = transport && (!strcmp(transport, "direct") || !strcmp(transport, "fixture"));
     const char* channel = getenv("CHANNEL_ID");
     int64_t channel_id;
-    bool publishing = remote && writes && !strcmp(writes, "true") && getenv("PUBLISH_MODE") &&
-                      allowed("PUBLISH_MODE", "approval") && !office_writes && channel &&
-                      !strncmp(channel, "-100", 4) && channel[4] && atlas_positive_id(channel + 1, &channel_id);
+    bool managed = (transport && !strcmp(transport, "direct")) ||
+                   (getenv("ATLAS_TEST_ASSISTANT") && allowed("ATLAS_TEST_ASSISTANT", "1"));
+    bool manual = managed && getenv("ATLAS_CHANNEL_BINDING") && allowed("ATLAS_CHANNEL_BINDING", "true") &&
+                  allowed("PUBLISH_MODE", "approval");
+    bool legacy = !managed && (allowed("PUBLISH_MODE", "approval") || allowed("PUBLISH_MODE", "auto")) && channel &&
+                  !strncmp(channel, "-100", 4) && channel[4] && atlas_positive_id(channel + 1, &channel_id);
+    bool publishing = remote && writes && !strcmp(writes, "true") && getenv("PUBLISH_MODE") && (manual || legacy);
 
     if (!config || !allowed("TRADING_MODE", "off") || (!remote && !allowed("TELEGRAM_TRANSPORT", "local")) ||
         (!publishing && (!allowed("PUBLISH_MODE", "draft") || (!allowed("EXTERNAL_WRITES", "false") && !office_writes))))

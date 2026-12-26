@@ -1,9 +1,9 @@
 #include "apps/tools.h"
+#include "apps/mcp_setup.h"
 #include "apps/automation.h"
 #include "core/registry.h"
 #include "core/workflow.h"
 #include "providers/local.h"
-#include "modules/setup/setup.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,18 +103,31 @@ bool tools_handles(const struct atlas_job* job)
 {
     const char* text = json_text(job->event, "text");
 
-    if (automation_handles(job) || !strncmp(job->action, "tool_", 5))
+    if (automation_handles(job) || !strncmp(job->action, "tool_", 5) || (!*job->action && !strcmp(text, "/mcp")))
     {
         return true;
     }
 
-    return !*job->action && *text == '/' && strcmp(text, "/start") && strcmp(text, "/providers") &&
-           strcmp(text, "/cancel") && json_object_size(job->profile);
+    return !*job->action && *text == '/' && strcmp(text, "/start") && strcmp(text, "/help") &&
+           strcmp(text, "/providers") && strcmp(text, "/cancel") && json_object_size(job->profile);
 }
 
 static json_t* notice(const char* text)
 {
     return json_pack("{s:s,s:[]}", "text", text, "buttons");
+}
+
+static json_t* project_snapshot(void* data, const char* tool, json_t* permissions, json_t* input)
+{
+    struct tool_context* context = data;
+    if (strcmp(tool, "project.summary") || json_array_size(permissions) != 1 ||
+        !json_is_string(json_array_get(permissions, 0)) ||
+        strcmp(json_string_value(json_array_get(permissions, 0)), "project.read") || cancelled(data))
+    {
+        return NULL;
+    }
+
+    return db_project_summary(context->db, context->config, context->job, input);
 }
 
 static bool connection_allowed(void* data, const char* id)
@@ -145,9 +158,11 @@ static json_t* connections(struct registry_call* call, const char* text)
             json_decref(list);
             list = next;
         }
-        json_t* summary = list ? json_sprintf("%s\n/mcp list имя · /mcp off имя · /mcp on имя", json_string_value(list)) : NULL;
+        struct tool_context* context = call->context;
+        reply = list ? mcp_setup_menu(context->db, context->config, context->job,
+                                      json_object_size(servers) ? json_string_value(list) : NULL)
+                     : NULL;
         json_decref(list);
-        reply = summary ? json_pack("{s:o}", "text", summary) : NULL;
     }
     else
     {
@@ -359,8 +374,9 @@ static json_t* model_definitions(json_t* menu)
     json_array_foreach(menu, i, entry)
     {
         json_t* schema = json_object_get(entry, "parameters");
-        json_t* tool = json_pack("{s:s,s:s,s:O}", "name", json_text(entry, "command"),
-                                 "description", json_text(entry, "tool"), "parameters", schema);
+        json_t* description = json_sprintf("%s v%s", json_text(entry, "tool"), json_text(entry, "version"));
+        json_t* tool = json_pack("{s:s,s:o,s:O}", "name", json_text(entry, "command"),
+                                 "description", description, "parameters", schema);
         if (!tool || json_array_append_new(definitions, tool))
         {
             json_decref(definitions);
@@ -369,6 +385,97 @@ static json_t* model_definitions(json_t* menu)
     }
 
     return definitions;
+}
+
+// Ordinary chat may compute local previews. MCP and mutating tools always
+// require a separate flow. Reload grants before every call, even mid-turn.
+json_t* tools_for_dialog(PGconn* db, const struct atlas_config* config, const struct atlas_job* job,
+                         json_t* definitions, json_t* request)
+{
+    if (!refresh(db, config))
+    {
+        return NULL;
+    }
+
+    char scope[96];
+    int n = snprintf(scope, sizeof(scope), "%lld/%lld/%lld", (long long)config->bot_id,
+                     (long long)config->owner_id, (long long)json_integer_value(json_object_get(job->event, "topic_id")));
+    if (n <= 0 || (size_t)n >= sizeof(scope))
+    {
+        return NULL;
+    }
+
+    struct tool_context context = {.db = db, .config = config, .job = job};
+    struct registry_call call = {
+        .job_id = (uint64_t)job->id,
+        .trace_id = job->trace_id,
+        .initiator = "model",
+        .scope = scope,
+        .role = "owner",
+        .deadline_ms = registry_clock_ms() + 5000,
+        .permissions = json_object_get(policy, "owner_permissions"),
+        .context = &context,
+        .cancelled = cancelled,
+        .snapshot = project_snapshot,
+        .dry_run = true,
+    };
+
+    json_t* menu = registry_model_menu(active, &call);
+    for (size_t index = json_array_size(menu); index > 0; index--)
+    {
+        json_t* entry = json_array_get(menu, index - 1);
+        json_t* permissions = json_object_get(entry, "permissions");
+        size_t i;
+        json_t* item;
+        bool approved = false;
+        json_array_foreach(json_object_get(policy, "preview_tools"), i, item)
+        {
+            if (json_equal(item, json_object_get(entry, "tool")))
+            {
+                approved = true;
+                break;
+            }
+        }
+        const char* permission = json_string_value(json_array_get(permissions, 0));
+        if (!approved || json_array_size(permissions) != 1 || !permission ||
+            (strcmp(permission, "text.read") && strcmp(permission, "project.read")))
+        {
+            json_array_remove(menu, index - 1);
+        }
+    }
+
+    json_t* choices = model_definitions(menu);
+    if (!request)
+    {
+        json_decref(menu);
+        return choices;
+    }
+
+    json_t* result = NULL;
+    size_t i;
+    json_t* entry;
+    json_array_foreach(menu, i, entry)
+    {
+        if (strcmp(json_text(entry, "command"), json_text(request, "name")) ||
+            !json_equal(choices, definitions) || cancelled(&context))
+        {
+            continue;
+        }
+
+        uint64_t cost = 0;
+        int32_t status = registry_run(active, &call, json_text(entry, "tool"),
+                                      json_object_get(request, "arguments"), &result, &cost);
+        if (status != AGENT_OK || cost || json_dumpb(result, NULL, 0, JSON_COMPACT) > 8192)
+        {
+            json_decref(result);
+            result = NULL;
+        }
+        break;
+    }
+
+    json_decref(choices);
+    json_decref(menu);
+    return result;
 }
 
 // One selection request per turn. Only a separate owner confirmation can run
@@ -383,7 +490,7 @@ static json_t* model_select(struct tool_context* context, json_t* menu, const ch
 
     if (!json_is_true(json_object_get(json_object_get(profile, "capabilities"), "tools")))
     {
-        return notice(setup_error("tools"));
+        return notice(provider_error("tools"));
     }
 
     json_t* definitions = model_definitions(menu);
@@ -414,7 +521,7 @@ static json_t* model_select(struct tool_context* context, json_t* menu, const ch
             return json_pack("{s:b}", "wait_for_key", 1);
         }
 
-        return json_pack("{s:s,s:o,s:b}", "text", error ? setup_error(error) : "Инструмент не выбран. Действий нет.",
+        return json_pack("{s:s,s:o,s:b}", "text", error ? provider_error(error) : "Инструмент не выбран. Действий нет.",
                          "usage", provider_usage(&turn), "model_error", error != NULL);
     }
 
@@ -559,6 +666,7 @@ static json_t* dispatch(PGconn* db, const struct atlas_config* config, const str
         .context = &context,
         .cancelled = cancelled,
         .connection_allowed = connection_allowed,
+        .snapshot = project_snapshot,
         .dry_run = preview,
     };
 
@@ -591,31 +699,7 @@ static json_t* dispatch(PGconn* db, const struct atlas_config* config, const str
     json_t* menu = registry_menu(active, &call);
     json_t* reply = NULL;
 
-    if (!strcmp(text, "/help"))
-    {
-        reply = tools_menu(menu);
-        const char* help = "Подключения и инструменты — /providers, /modules, /mcp, /ask задача.\n"
-                           "Память — /project, /memory, /prefer, /goal, /policy, /forget.\n"
-                           "Пришли документ, фото, альбом или голос. Сохранить результат — /save.\n"
-                           "Документы — /pdf, /docx, /xlsx. Изображения — /cover, /illustration, /edit, /chart.\n"
-                           "Расписания — /timezone, /schedule, /remind, /daily, /onmarket.\n"
-                           "Уведомления — /alerts, /goalremind. Идеи — /digest, /insights, /plan.\n"
-                           "Автоматизация — /catalog, /function, /automate, /automations, /running, /rollback.\n"
-                           "Внешние действия — /actions, /actions pause, /actions resume.\n"
-                           "Сервисы — /services, /board, /task, /move, /sync, /event, /sheet, /drive, /figma.\n"
-                           "Отчёты — /report day, /report week, /reports. Редакция — /editor, /rubric, /feed.\n"
-                           "Канал — /channel, /post new, /post, /archive.\n"
-                           "Уроки — /learn, /study комиссии. Рынок — /market, /signal, /watch, /backtest. Портфель — /portfolio, /size.\n"
-                           "Симуляции — /results, /trades, /paper account, /post stats.\n"
-                           "Субсчёт Walt — /walt. Наблюдения — /walt watches.\n"
-                           "Состояние бота — /status. Остановить задание в этой теме — /cancel.";
-        if (reply && json_object_set_new(reply, "text", json_string(help)))
-        {
-            json_decref(reply);
-            reply = NULL;
-        }
-    }
-    else if (!strcmp(text, "/modules"))
+    if (!strcmp(text, "/modules"))
     {
         reply = tools_menu(menu);
     }

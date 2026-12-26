@@ -2,13 +2,15 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 import os
+import time
 from urllib.parse import urlsplit, parse_qs
 
 NOW = int(datetime(2026, 12, 23, 18, 30, tzinfo=timezone.utc).timestamp()) * 1000
 WIDTH = {"15m": 900000, "1h": 3600000, "4h": 14400000}
 PAIR = {"BTCUSDT": 9512345, "ETHUSDT": 338866}
-TEST = {"FLATUSDT", "DOWNUSDT", "UPUSDT", "HALTUSDT", "GAPUSDT", "BADUSDT", "DUPUSDT", "LOSSUSDT",
-        "STALEUSDT", "MISSUSDT", "SHORTUSDT", "CONFLICTUSDT", "OFFLINEUSDT"}
+TEST = {"SLOWUSDT", "FLATUSDT", "DOWNUSDT", "UPUSDT", "HALTUSDT", "GAPUSDT", "BADUSDT", "DUPUSDT", "LOSSUSDT",
+        "STALEUSDT", "MISSUSDT", "SHORTUSDT", "CONFLICTUSDT", "OFFLINEUSDT", "OUTAGEUSDT"}
+outage_checks = 0
 
 
 def price(cents):
@@ -61,6 +63,7 @@ def candles(symbol, frame, instant=NOW):
 
 
 def handle(server):
+    global outage_checks
     request = urlsplit(server.path)
     endpoint = request.path.removeprefix("/market/api/v3/")
     args = parse_qs(request.query)
@@ -76,6 +79,12 @@ def handle(server):
         return server.reply({"code": -1121}, 400)
     if symbol == "OFFLINEUSDT":
         return server.reply({}, 503)
+    if symbol == "SLOWUSDT" and endpoint == "exchangeInfo":
+        time.sleep(3)
+    if symbol == "OUTAGEUSDT" and endpoint == "exchangeInfo":
+        outage_checks += 1
+        if outage_checks > 1:
+            return server.reply({}, 503)
     if endpoint == "exchangeInfo":
         return server.reply({"timezone": "UTC", "symbols": [{
             "symbol": symbol, "baseAsset": symbol[:-4], "quoteAsset": "USDT",
@@ -92,4 +101,11 @@ def handle(server):
     frame = args.get("interval", [""])[0]
     if endpoint == "klines" and frame in WIDTH and args.get("limit") == ["101"]:
         return server.reply(candles(symbol, frame, instant))
+    if endpoint == "klines" and frame in WIDTH and args.get("limit") == ["100"]:
+        end = int(args["endTime"][0])
+        assert end % WIDTH[frame] == WIDTH[frame]-1
+        if symbol == "LOSSUSDT":
+            # The controlled loss series starts at the first public candle.
+            return server.reply([])
+        return server.reply(candles(symbol, frame, end+1)[:100])
     return server.reply({}, 404)

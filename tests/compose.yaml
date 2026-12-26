@@ -26,6 +26,8 @@ services:
       retries: 25
   check:
     image: atlas-check:${ATLAS_TEST_TAG:-local}
+    tmpfs:
+      - /run/atlas-seal
     build:
       context: ..
       target: builder
@@ -50,10 +52,17 @@ services:
         psql -Xq -v ON_ERROR_STOP=1 -f tests/upgrade.sql
         make migrate
         make migrate
+        psql -Xq -v ON_ERROR_STOP=1 -f tests/walt_controls.sql
+        psql -Xq -v ON_ERROR_STOP=1 -f tests/outlook_numbers.sql
         python3 tests/feeds_test.py
+        python3 tests/research_test.py
         python3 tests/layouts_test.py
         make -s test-transport test-sdk sanitize
         ATLAS_TEST_BIN=build-asan python3 tests/integration.py
+        ATLAS_TEST_BIN=build-asan make -s test-tooken
+        ATLAS_TEST_BIN=build-asan make -s test-mcp
+        ATLAS_TEST_BIN=build-asan python3 tests/menu_navigation.py
+        ATLAS_TEST_BIN=build-asan python3 tests/web_research.py
 networks:
   default:
     internal: true

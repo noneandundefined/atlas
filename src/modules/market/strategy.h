@@ -24,6 +24,9 @@ extern const struct market_rules market_default_rules;
 // Use only candles [0, count). History never reads a contemporary order book.
 json_t* market_decide(const json_t* snapshot, const struct market_rules* rules,
                       size_t count, bool historical);
+// Mark-price candles have neither a spot order book nor traded volume.
+// Borrow a snapshot from market_mark_series; release the result with json_decref.
+json_t* market_decide_mark(const json_t* snapshot, const struct market_rules* rules);
 // Optional execution_events must be aligned with candles. Each element
 // is null or {open: bool, parts: 0..10000, funding_bps: -1000..1000}.
 // A positive rate is paid by a long at the opening boundary.

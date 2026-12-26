@@ -5,8 +5,62 @@
 
 #include <curl/curl.h>
 #include <openssl/evp.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+bool channel_managed(void)
+{
+    const char* transport = getenv("TELEGRAM_TRANSPORT");
+    const char* test = getenv("ATLAS_TEST_ASSISTANT");
+    return (transport && !strcmp(transport, "direct")) || (test && !strcmp(test, "1"));
+}
+
+json_t* channel_target(struct channel_client* client, PGconn* db, const struct atlas_config* config,
+                       const struct atlas_job* job)
+{
+    json_t* result;
+    if (channel_managed())
+    {
+        const char* transport = getenv("TELEGRAM_TRANSPORT");
+        bool direct = transport && !strcmp(transport, "direct");
+        json_t* request = json_pack("{s:s,s:b,s:b}", "op", "target", "managed", 1, "direct", direct);
+        result = request ? db_publication(db, config, job, request) : NULL;
+        json_decref(request);
+        if (!result || json_object_get(result, "text"))
+        {
+            return result;
+        }
+        client->binding = json_integer_value(json_object_get(result, "binding"));
+        if (client->binding <= 0)
+        {
+            json_decref(result);
+            return NULL;
+        }
+    }
+    else
+    {
+        const char* channel = getenv("CHANNEL_ID");
+        int64_t number;
+        if (!channel || strncmp(channel, "-100", 4) || !channel[4] || !atlas_positive_id(channel + 1, &number))
+        {
+            return json_pack("{s:s}", "text",
+                             "Канал не подключён. Для настройки спроси «Как подключить канал?». "
+                             "Уже можно написать «Придумай пост для канала» и обсудить текст здесь.");
+        }
+        result = json_pack("{s:I}", "channel", (json_int_t)-number);
+    }
+
+    json_int_t id = json_integer_value(json_object_get(result, "channel"));
+    int n = snprintf(client->number, sizeof(client->number), "%lld", (long long)id);
+    if (n <= 4 || (size_t)n >= sizeof(client->number) || strncmp(client->number, "-100", 4))
+    {
+        json_decref(result);
+        return NULL;
+    }
+    client->id = id;
+    return result;
+}
 
 static json_t* feed_address(json_t* feed, const char* day, bool direct)
 {
@@ -43,7 +97,8 @@ json_t* channel_feed(const struct channel_client* client, json_t* feed, const ch
 {
     const char* mode = getenv("ATLAS_FEED_TRANSPORT");
     bool direct = mode && !strcmp(mode, "direct");
-    if (mode && !direct && strcmp(mode, "fixture"))
+    const char* transport = getenv("TELEGRAM_TRANSPORT");
+    if (!direct && ((mode && strcmp(mode, "fixture")) || (transport && !strcmp(transport, "direct"))))
     {
         return NULL;
     }
@@ -78,8 +133,9 @@ json_t* channel_feed(const struct channel_client* client, json_t* feed, const ch
 static json_t* telegram(const struct channel_client* client, const char* method, json_t* body,
                         unsigned char* file, size_t size)
 {
-    if (bot_api_remote() && (!bot_api_publishing() || !getenv("CHANNEL_ID") || strcmp(client->number, getenv("CHANNEL_ID")) ||
-                             !strcmp(method, "verify")))
+    const char* fixed = getenv("CHANNEL_ID");
+    bool selected = channel_managed() ? client->binding > 0 : fixed && !strcmp(client->number, fixed);
+    if (!selected || (bot_api_remote() && (!bot_api_publishing() || !strcmp(method, "verify"))))
     {
         json_decref(body);
         return NULL;
@@ -94,6 +150,7 @@ static json_t* telegram(const struct channel_client* client, const char* method,
             .file = file,
             .file_size = size,
             .telegram_form = file != NULL,
+            .literal_caption = true,
             .progress = client->running,
             .context = client->context,
         };
@@ -107,6 +164,15 @@ static json_t* telegram(const struct channel_client* client, const char* method,
     json_decref(url);
     json_decref(body);
     return result;
+}
+
+json_int_t channel_members(const struct channel_client* client)
+{
+    json_t* body = json_pack("{s:I}", "chat_id", client->id);
+    json_t* result = telegram(client, "getChatMemberCount", body, NULL, 0);
+    json_int_t count = json_is_integer(result) ? json_integer_value(result) : -1;
+    json_decref(result);
+    return count;
 }
 
 bool channel_admin(const struct channel_client* client)

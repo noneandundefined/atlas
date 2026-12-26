@@ -1,15 +1,11 @@
-# Applied after personal.yaml. Never use a default/demo recipient here.
-x-channel: &channel
-  CHANNEL_ID: ${ATLAS_PUBLISH_CHANNEL:?choose the destination explicitly}
-  PUBLISH_MODE: approval
-  EXTERNAL_WRITES: "true"
-
+# The personal worker resolves its destination in the active private space.
 services:
-  gateway:
-    environment: *channel
-  scheduler:
-    environment: *channel
   worker:
-    environment: *channel
-  fast:
-    environment: *channel
+    environment:
+      CHANNEL_ID: ""
+      ATLAS_CHANNEL_BINDING: "true"
+      PUBLISH_MODE: approval
+      EXTERNAL_WRITES: "true"
+      ATLAS_OFFICE_CONFIG: ${ATLAS_OFFICE_CONFIG:-}
+      ATLAS_BOARD_WRITES: ${ATLAS_BOARD_WRITES:-false}
+      ATLAS_CALENDAR_WRITES: ${ATLAS_CALENDAR_WRITES:-false}

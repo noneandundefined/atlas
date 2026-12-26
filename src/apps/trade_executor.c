@@ -1,5 +1,10 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "storage/db.h"
 #include "integrations/walt/client.h"
+#include "modules/market/candles.h"
 
 #include <curl/curl.h>
 #include <signal.h>
@@ -110,6 +115,56 @@ static json_t* failure(struct walt_client* c)
     return json_pack("{s:s}", "error", code);
 }
 
+// Never exchange a code in the callback thread or as part of a later
+// account request. The original owner and topic are bound by the login job.
+static void complete_login(struct executor* e)
+{
+    struct walt_client* c = &e->client;
+    if (!c->login_job || !walt_login_ready())
+    {
+        return;
+    }
+
+    const char* sql = "SELECT walt_complete_login($1,$2,$3)";
+    json_t* input = json_pack("{s:I,s:I,s:I,s:b}", "space", e->space, "generation", e->generation,
+                              "job", c->login_job, "trade", c->trading);
+    json_t* status = input ? query(e, sql, input) : NULL;
+    if (!status)
+    {
+        json_decref(input);
+        return;
+    }
+
+    bool current = json_is_true(json_object_get(status, "valid"));
+    json_decref(status);
+    status = NULL;
+    bool connected = false;
+    if (current)
+    {
+        e->deadline = monotonic() + 20;
+        bool verified = walt_verify_access(c);
+        if (!stopping && !json_object_set_new(input, "success", json_boolean(verified)) &&
+            !json_object_set_new(input, "stage", json_string(c->login_stage ? c->login_stage : "unknown")))
+        {
+            status = query(e, sql, input);
+            connected = verified && json_is_true(json_object_get(status, "valid"));
+        }
+    }
+
+    // The local receipt and Telegram share the result of the same commit.
+    walt_login_finish(string(status, "message"));
+    json_decref(status);
+    json_decref(input);
+    if (connected)
+    {
+        c->login_job = 0;
+    }
+    else
+    {
+        walt_clear(c, false);
+    }
+}
+
 static bool observe(struct executor* e, const char* symbol, json_t* snapshot)
 {
     json_t* params = json_pack("{s:I,s:I,s:s,s:O}", "space", e->space, "generation", e->generation,
@@ -122,12 +177,12 @@ static bool observe(struct executor* e, const char* symbol, json_t* snapshot)
     return ok;
 }
 
-// Poll only positions already linked to this fixture grant. A poll does
+// Poll only positions already linked to this grant. A poll does
 // not own a Telegram job, and never holds a database lock during a read.
 static void monitor(struct executor* e)
 {
     struct walt_client* c = &e->client;
-    if (!c->fixture || !c->authorized || !e->space)
+    if (!c->authorized || !e->space)
     {
         return;
     }
@@ -154,27 +209,29 @@ static void monitor(struct executor* e)
     json_decref(due);
 }
 
-static json_t* reconcile(struct executor* e, json_t* snapshot)
+static json_t* reconcile(struct executor* e, json_t* snapshot, json_t* order)
 {
-    json_t* input = json_pack("{s:I,s:O}", "job", (json_int_t)e->job.id,
-                              "snapshot", snapshot ? snapshot : json_null());
+    json_t* input = json_pack("{s:I,s:O,s:s}", "job", (json_int_t)e->job.id,
+                              "snapshot", snapshot ? snapshot : json_null(),
+                              "order", order ? json_string_value(order) : "");
     json_t* report = input ? query(e, "SELECT walt_reconcile($1,$2,$3)", input) : NULL;
     json_decref(input);
     return report;
 }
 
-static json_t* execute(struct executor* e)
+static json_t* execute(struct executor* e, bool automatic)
 {
     struct walt_client* c = &e->client;
     // The intent is already committed as unknown. Even an interrupted or
     // malformed response must never put this capability back in circulation.
-    walt_execute(c);
+    json_t* order = walt_execute(c, automatic);
     json_t* snapshot = NULL;
     if (!c->revoked && !c->restricted && alive(e))
     {
         snapshot = walt_read(c, string(e->job.event, "symbol"));
     }
-    json_t* result = reconcile(e, snapshot);
+    json_t* result = reconcile(e, snapshot, order);
+    json_decref(order);
     json_decref(snapshot);
     if (c->restricted || c->revoked)
     {
@@ -183,18 +240,171 @@ static json_t* execute(struct executor* e)
     return result;
 }
 
+// Walt previews expire independently of OAuth. Normalize the provider's
+// absolute UTC timestamp without granting extra time on clock changes.
+static json_int_t preview_deadline(json_t* value)
+{
+    if (json_is_integer(value))
+    {
+        json_int_t stamp = json_integer_value(value);
+        if (stamp >= 1000000000 && stamp <= 9999999999LL)
+        {
+            return stamp * 1000;
+        }
+        return stamp >= 1000000000000LL && stamp <= 9999999999999LL ? stamp : 0;
+    }
+
+    const char* text = json_string_value(value);
+    struct tm utc = {0};
+    if (!text || strlen(text) < 20 || strlen(text) > 35 ||
+        sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2d", &utc.tm_year, &utc.tm_mon, &utc.tm_mday,
+               &utc.tm_hour, &utc.tm_min, &utc.tm_sec) != 6)
+    {
+        return 0;
+    }
+    utc.tm_year -= 1900;
+    utc.tm_mon--;
+    time_t stamp = timegm(&utc);
+    char normalized[20];
+    if (stamp < 0 || strftime(normalized, sizeof(normalized), "%Y-%m-%dT%H:%M:%S", &utc) != 19 ||
+        strncmp(text, normalized, 19))
+    {
+        return 0;
+    }
+
+    const char* suffix = text + 19;
+    int millis = 0;
+    if (*suffix == '.')
+    {
+        suffix++;
+        size_t digits = strspn(suffix, "0123456789");
+        if (!digits || digits > 9)
+        {
+            return 0;
+        }
+        for (size_t i = 0; i < 3; i++)
+        {
+            millis = millis * 10 + (i < digits ? suffix[i] - '0' : 0);
+        }
+        suffix += digits;
+    }
+    if (strcmp(suffix, "Z") && strcmp(suffix, "+00:00"))
+    {
+        return 0;
+    }
+    return (json_int_t)stamp * 1000 + millis;
+}
+
+static bool risk_passed(json_t* result)
+{
+    json_t* passed = json_object_get(result, "checksPassed");
+    json_t* checks = json_object_get(result, "riskChecks");
+    if ((passed && !json_is_true(passed)) || (checks && !json_is_array(checks)))
+    {
+        return false;
+    }
+
+    json_t* item;
+    size_t i;
+    json_array_foreach(checks, i, item)
+    {
+        if (!json_is_true(json_object_get(item, "passed")))
+        {
+            return false;
+        }
+    }
+    return json_is_true(passed) || json_array_size(checks) > 0;
+}
+
+// Only local descriptions of understood warning codes may reach the owner.
+// Unknown warnings cannot be silently omitted from an approval.
+static bool warnings(json_t* check, json_t* result, bool fixture)
+{
+    json_t* raw = json_object_get(result, "warnings");
+    if ((raw && !json_is_array(raw)) || json_array_size(raw) > 8 ||
+        json_object_set_new(check, "warnings", json_array()))
+    {
+        return false;
+    }
+
+    size_t i;
+    json_t* item;
+    json_array_foreach(raw, i, item)
+    {
+        const char* code = json_is_string(item) ? json_string_value(item) : string(item, "code");
+        if (fixture && !strcmp(code, "demo"))
+        {
+            continue;
+        }
+        const char* label = NULL;
+        if (!strcmp(code, "high_leverage"))
+        {
+            label = "Высокое кредитное плечо";
+        }
+        else if (!strcmp(code, "slippage"))
+        {
+            label = "Возможно проскальзывание цены";
+        }
+        else if (!strcmp(code, "liquidation_risk"))
+        {
+            label = "Повышенный риск ликвидации";
+        }
+        if (!label || json_array_append_new(json_object_get(check, "warnings"), json_string(label)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A liquidation estimate is optional. When available, refuse a stop that
+// would trigger at or after liquidation. Neither level guarantees a fill.
+static bool liquidation_check(json_t* check, json_t* result)
+{
+    json_t* price = json_object_get(result, "liquidation_price");
+    json_t* alias = json_object_get(result, "liquidationPrice");
+    if (price && alias && !json_equal(price, alias))
+    {
+        return false;
+    }
+    if (!price)
+    {
+        price = alias;
+    }
+    if (!price || json_is_null(price))
+    {
+        return true;
+    }
+
+    json_t* args = json_object_get(check, "arguments");
+    const char* side = string(args, "side");
+    json_t* value = json_is_integer(price) ? json_sprintf("%lld", (long long)json_integer_value(price)) : json_incref(price);
+    int64_t level;
+    int64_t stop;
+    bool valid = market_units(value, &level) && level > 0 && market_units(json_object_get(args, "stopLoss"), &stop) &&
+                 ((!strcmp(side, "long") && level < stop) || (!strcmp(side, "short") && level > stop)) &&
+                 !json_object_set(check, "liquidation_price", value);
+    json_decref(value);
+    return valid;
+}
+
 static bool remember(struct executor* e, json_t* check, json_t* result, bool inspecting)
 {
-    bool app = json_is_true(json_object_get(result, "requiresConfirmation"));
-    json_t* expiry = json_object_get(result, "expiresAt");
-    if (!json_is_integer(expiry) || json_object_set(check, "expiresAt", expiry))
+    struct walt_client* c = &e->client;
+    json_t* required = json_object_get(result, "requiresConfirmation");
+    bool app = json_is_true(required);
+    json_int_t expiry = preview_deadline(json_object_get(result, "expiresAt"));
+    if (!expiry || (required && !json_is_boolean(required)) || !warnings(check, result, c->fixture) ||
+        !liquidation_check(check, result) ||
+        json_object_set_new(check, "expiresAt", json_integer(expiry)))
     {
         return false;
     }
 
     if (app)
     {
-        if (!*string(result, "intentId") || (inspecting && strcmp(string(result, "status"), "pending")) ||
+        if (!*string(result, "intentId") || json_object_get(result, "confirmationToken") ||
+            (inspecting && strcmp(string(result, "status"), "pending")) ||
             json_object_set_new(check, "app_required", json_true()))
         {
             return false;
@@ -202,41 +412,74 @@ static bool remember(struct executor* e, json_t* check, json_t* result, bool ins
     }
     else
     {
-        // Only accept the supported fixture warning and the exact reviewed
-        // fields. Never project remote free text or the capability into SQL.
-        json_t* warnings = json_object_get(result, "warnings");
         if ((inspecting && strcmp(string(result, "status"), "confirmed")) ||
-            !*string(result, "confirmationToken") || !*string(result, "operationId") ||
-            !json_is_true(json_object_get(result, "checksPassed")) ||
-            !json_equal(json_object_get(result, "summary"), json_object_get(check, "arguments")) ||
-            json_array_size(warnings) != 1 || !json_is_string(json_array_get(warnings, 0)) ||
-            strcmp(json_string_value(json_array_get(warnings, 0)), "demo"))
+            !*string(result, "confirmationToken") || strlen(string(result, "confirmationToken")) > 8192 ||
+            !risk_passed(result) || !json_equal(json_object_get(result, "summary"), json_object_get(check, "arguments")))
         {
             return false;
         }
     }
 
-    struct walt_client* c = &e->client;
+    bool autonomous = c->autonomous && c->ready_to_trade && !app && !inspecting &&
+                      !json_object_get(result, "intentId") && !json_object_get(result, "requiresUserConfirmation") &&
+                      !json_array_size(json_object_get(check, "warnings")) &&
+                      !json_object_get(json_object_get(check, "arguments"), "positionId");
+    if (json_object_set_new(check, "autonomous", json_boolean(autonomous)))
+    {
+        return false;
+    }
+
     json_decref(c->prepared);
     c->prepared = json_incref(result);
     c->preview_job = e->job.id;
+    c->preview_until = expiry;
+    c->prepared_auto = autonomous;
     return true;
+}
+
+static const char* operation_id(json_t* prepared)
+{
+    const char* id = string(prepared, "operationId");
+    if (strlen(id) != 36)
+    {
+        return "";
+    }
+    for (size_t i = 0; i < 36; i++)
+    {
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? id[i] != '-' : !strchr("0123456789abcdef", id[i]))
+        {
+            return "";
+        }
+    }
+    return id;
 }
 
 static json_t* prepare(struct executor* e, json_t* snapshot)
 {
     struct walt_client* c = &e->client;
-    json_t* input = json_pack("{s:I,s:I,s:O,s:I,s:s,s:b}", "job", (json_int_t)e->job.id,
+    json_t* plan = e->job.event;
+    const char* decision = string(plan, "decision");
+    bool automatic = c->fixture && c->allow_auto && !strcmp(decision, "automatic") &&
+                     json_is_true(json_object_get(plan, "autonomous"));
+    bool executable = (automatic || !strcmp(decision, "approve")) &&
+                      json_integer_value(json_object_get(plan, "review")) == c->preview_job &&
+                      walt_executable(c, automatic);
+    json_t* input = json_pack("{s:I,s:I,s:O,s:I,s:s,s:b,s:b}", "job", (json_int_t)e->job.id,
                               "attempt", (json_int_t)e->job.attempt, "snapshot", snapshot,
-                              "preview", c->preview_job, "order", string(c->prepared, "operationId"),
-                              "executable", walt_executable(c));
+                              "preview", c->preview_job, "order", operation_id(c->prepared),
+                              "executable", executable, "autonomous", automatic && executable);
     json_t* check = input ? query(e, "SELECT walt_gate($1,$2,$3)", input) : NULL;
     json_decref(input);
 
     if (json_is_true(json_object_get(check, "execute")))
     {
         json_decref(check);
-        return execute(e);
+        if (!executable)
+        {
+            return json_pack("{s:s}", "error", "policy");
+        }
+        return execute(e, automatic);
     }
 
     json_t* args = json_object_get(check, "arguments");
@@ -296,9 +539,9 @@ static json_t* process(struct executor* e)
     }
     if (!strcmp(op, "connect") || trade)
     {
-        if (trade && (!c->fixture || !c->authorized || c->trading ||
-                      (strcmp(e->ceiling, "confirm") && strcmp(e->ceiling, "auto")) ||
-                      !json_is_true(json_object_get(plan, "policy"))))
+        bool wallet = json_is_true(json_object_get(plan, "wallet")) && !strcmp(e->ceiling, "confirm");
+        bool upgrade = c->authorized && !c->trading && json_is_true(json_object_get(plan, "policy"));
+        if (trade && (!c->allow_trading || (!wallet && !upgrade)))
         {
             return json_pack("{s:s}", "error", "trade_denied");
         }
@@ -310,10 +553,25 @@ static json_t* process(struct executor* e)
         {
             if (json_object_get(message, "link"))
             {
+                c->login_job = e->job.id;
                 return message;
             }
+            bool grant_failed = !strcmp(string(message, "error"), "grant");
             json_decref(message);
-            if (!c->restricted)
+            // Discovery and link creation run before any grant exists. A
+            // failed registration says nothing about the owner's permissions.
+            if (!grant_failed && !c->restricted)
+            {
+                walt_clear(c, false);
+                if (wallet)
+                {
+                    return json_pack("{s:s,s:s}", "error", "unavailable", "report",
+                                     "Не удалось получить ссылку для входа в Wallet MCP. "
+                                     "Подключение не началось. Попробуй позже через «🔌 Интеграции» → «🔌 Подключить Wallet».");
+                }
+                return json_pack("{s:s}", "error", "unavailable");
+            }
+            if (grant_failed && !c->restricted)
             {
                 c->revoked = true;
             }
@@ -325,12 +583,28 @@ static json_t* process(struct executor* e)
     {
         return json_pack("{s:s}", "error", "disconnected");
     }
-    if (!strcmp(op, "preview") && (!c->trading || !c->fixture))
+    if (c->login_job)
+    {
+        return json_pack("{s:s}", "error", "pending");
+    }
+    if (!strcmp(op, "signal"))
+    {
+        json_t* result = walt_signal(c, plan);
+        return result ? result : failure(c);
+    }
+    // The personal assistant asks for in-flight orders. The older scoped
+    // history view also needs terminal fills and the account snapshot.
+    if (!strcmp(op, "orders") && json_is_true(json_object_get(plan, "wallet")))
+    {
+        json_t* result = walt_orders(c, string(plan, "symbol"));
+        return result ? result : failure(c);
+    }
+    if (!strcmp(op, "preview") && (!c->trading || !c->allow_trading))
     {
         return json_pack("{s:s}", "error", "trade_denied");
     }
     json_t* snapshot = walt_read(c, string(plan, "symbol"));
-    if (c->fixture && !observe(e, string(plan, "symbol"), snapshot))
+    if (!observe(e, string(plan, "symbol"), snapshot))
     {
         json_decref(snapshot);
         return failure(c);
@@ -340,14 +614,21 @@ static json_t* process(struct executor* e)
         return failure(c);
     }
 
-    if (!strcmp(op, "reconcile") && c->fixture)
+    if (!strcmp(op, "reconcile"))
     {
-        json_t* report = reconcile(e, snapshot);
+        json_t* report = reconcile(e, snapshot, NULL);
         json_decref(snapshot);
         return report;
     }
     if (!strcmp(op, "preview"))
     {
+        if (!c->ready_to_trade && json_is_true(json_object_get(plan, "wallet")))
+        {
+            json_decref(snapshot);
+            return json_pack("{s:s,s:s}", "error", "not_ready", "report",
+                             "Wallet подключён, но готовность к торговле не подтверждена. "
+                             "Проверь агентский счёт в Wallet. Заявка не отправлена.");
+        }
         json_t* data = prepare(e, snapshot);
         json_decref(snapshot);
         return data ? data : failure(c);
@@ -388,7 +669,18 @@ static bool configure(struct executor* e)
         e->ceiling = "off";
     }
 
-    e->client.fixture = !transport || !strcmp(transport, "fixture");
+    const char* writes = getenv("EXTERNAL_WRITES");
+    bool read = !strcmp(e->ceiling, "readonly");
+    bool trade = !strcmp(e->ceiling, "confirm") || !strcmp(e->ceiling, "auto");
+    bool callback_fixture = transport && !strcmp(transport, "fixture_callback") && (read || trade);
+    e->client.fixture = !transport || !strcmp(transport, "fixture") || callback_fixture;
+    e->client.interactive = callback_fixture || (!e->client.fixture && (read || trade));
+    e->client.allow_trading = trade && (!e->client.interactive || (writes && !strcmp(writes, "true")));
+    e->client.allow_auto = e->client.fixture && e->client.allow_trading && !strcmp(e->ceiling, "auto");
+    if (!e->client.fixture && !strcmp(e->ceiling, "auto"))
+    {
+        return false;
+    }
     e->client.context = e;
     e->client.alive = alive;
     e->config.lease_seconds = "12";
@@ -399,9 +691,8 @@ static bool configure(struct executor* e)
         e->config.queue_limit = "1000";
     }
     int64_t capacity;
-    bool safe = !strcmp(e->ceiling, "off") || !strcmp(e->ceiling, "paper") || !strcmp(e->ceiling, "readonly");
-    bool demo = e->client.fixture && (!strcmp(e->ceiling, "confirm") || !strcmp(e->ceiling, "auto"));
-    return (safe || demo) && (e->client.fixture || !strcmp(transport, "direct")) &&
+    bool safe = !strcmp(e->ceiling, "off") || !strcmp(e->ceiling, "paper") || read;
+    return (safe || e->client.allow_trading) && (e->client.fixture || !strcmp(transport, "direct")) &&
            atlas_positive_id(getenv("TELEGRAM_BOT_ID"), &e->config.bot_id) &&
            atlas_positive_id(getenv("OWNER_TELEGRAM_ID"), &e->config.owner_id) &&
            atlas_positive_id(e->config.queue_limit, &capacity) && capacity <= 1000000;
@@ -444,12 +735,15 @@ static bool heartbeat(struct executor* e)
         return false;
     }
 
+    bool autonomous = e->client.ready_to_trade && e->client.autonomous;
     const char* args[] = {getenv("TELEGRAM_BOT_ID"), getenv("OWNER_TELEGRAM_ID"),
-                          e->config.queue_limit, e->ceiling, space, generation, preview};
-    const char* sql = "SELECT walt_pulse($1,$2,$3,$4,$5,$6),"
+                          e->config.queue_limit, e->ceiling, space, generation, preview,
+                          e->client.fixture ? "fixture" : "direct", e->client.authorized ? "true" : "false",
+                          autonomous ? "true" : "false"};
+    const char* sql = "SELECT walt_pulse($1,$2,$3,$4,$5,$6,$8,$9,$10),"
                       "EXISTS (SELECT FROM walt_previews WHERE job_id=$7 AND space_id=$5 "
                       "AND state='waiting_approval' AND expires_at>clock_timestamp())";
-    PGresult* r = PQexecParams(e->db, sql, 7, NULL, args, NULL, NULL, 0);
+    PGresult* r = PQexecParams(e->db, sql, 10, NULL, args, NULL, NULL, 0);
     bool ok = r && PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1;
     if (ok && strcmp(PQgetvalue(r, 0, 1), "t"))
     {
@@ -489,6 +783,7 @@ static void run(struct executor* e)
             }
             else
             {
+                complete_login(e);
                 monitor(e);
             }
         }
@@ -530,18 +825,18 @@ int main(void)
         return EXIT_FAILURE;
     }
     chttpx_app_t app;
-    bool direct = !e.client.fixture && !strcmp(e.ceiling, "readonly");
-    if (direct && cHTTPX_AppInit(&app) != cHTTPX_OK)
+    bool listen = e.client.interactive;
+    if (listen && cHTTPX_AppInit(&app) != cHTTPX_OK)
     {
         curl_global_cleanup();
         return EXIT_FAILURE;
     }
-    bool ready = !direct || walt_listen(&app);
+    bool ready = !listen || walt_listen(&app);
     if (ready)
     {
         run(&e);
     }
-    if (direct)
+    if (listen)
     {
         cHTTPX_AppShutdown(&app);
     }

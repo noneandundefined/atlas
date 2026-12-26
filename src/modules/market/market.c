@@ -2,6 +2,7 @@
 #include "candles.h"
 #include "strategy.h"
 #include "integrations/spot.h"
+#include "integrations/dialog.h"
 #include "providers/local.h"
 
 #include <stdlib.h>
@@ -100,10 +101,10 @@ static json_t* choices(const char* pair, const char* interval)
     return keys;
 }
 
-static json_t* read_snapshot(struct market_request* ctx, const char* pair, const char* interval)
+static json_t* read_snapshot(struct market_request* ctx, const char* pair, const char* interval, bool history)
 {
     struct timespec now;
-    json_t* raw = spot_read(ctx->demo, pair, interval, ctx->frame, running, ctx);
+    json_t* raw = spot_read(ctx->demo, pair, interval, ctx->frame, history, running, ctx);
     if (!running(ctx) || clock_gettime(CLOCK_REALTIME, &now))
     {
         json_decref(raw);
@@ -159,6 +160,12 @@ static json_t* explain(struct market_request* ctx, json_t* d)
     const char* facts = trend > 0 ? "Быстрая EMA выше медленной. Рост может замедлиться, если цена вернётся под среднюю." : "Быстрая EMA ниже медленной. При отскоке снижение может прерваться.";
     const char* costs = "Комиссия и проскальзывание уменьшают результат. При скачке цены выход может оказаться хуже стопа.";
     const char* lag = "Сигнал опирается на закрытие свечи. К моменту входа цена уже может уйти от уровня.";
+    json_t* profile = json_object_get(ctx->job->task_profiles, "analytics");
+    if (!profile || !json_is_true(json_object_get(json_object_get(profile, "capabilities"), "chat")))
+    {
+        return json_pack("{s:s,s:b}", "risk", facts, "selected", 0);
+    }
+
     int started = db_model_begin(ctx->db, ctx->config, ctx->job);
     if (started <= 0)
     {
@@ -177,7 +184,7 @@ static json_t* explain(struct market_request* ctx, json_t* d)
     struct explanation response = {.ctx = ctx};
     struct http_request request = {.progress = explain_running, .chunk = explain_chunk, .context = &response};
     struct provider_turn turn = {0};
-    const char* error = provider_turn(ctx->job->profile, json_string_value(prompt), &request, &turn);
+    const char* error = provider_turn(profile, json_string_value(prompt), &request, &turn);
     json_decref(prompt);
     json_decref(turn.call);
 
@@ -201,6 +208,62 @@ static json_t* explain(struct market_request* ctx, json_t* d)
                      "usage", provider_usage(&turn));
 }
 
+// One button press checks a bounded, server-selected list. Every candidate
+// must pass the same freshness, spread and strategy checks as a single quote.
+static json_t* next_signal(struct market_request* ctx, json_t* plan, json_t** selected)
+{
+    json_t* pairs = json_object_get(plan, "pairs");
+    const char* interval = json_text(plan, "interval");
+    size_t count = json_array_size(pairs);
+    if (!count || count > 6)
+    {
+        return NULL;
+    }
+
+    size_t checked = 0;
+    for (size_t i = 0; i < count && running(ctx); i++)
+    {
+        const char* pair = json_string_value(json_array_get(pairs, i));
+        if (!pair || strlen(pair) > 20 || strspn(pair, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != strlen(pair))
+        {
+            return NULL;
+        }
+
+        json_t* data = read_snapshot(ctx, pair, interval, false);
+        if (!data || strcmp(json_text(data, "reason"), "ready"))
+        {
+            json_decref(data);
+            continue;
+        }
+
+        json_t* decision = market_decide(data, &market_default_rules, json_array_size(json_object_get(data, "candles")), false);
+        if (!decision)
+        {
+            json_decref(data);
+            return NULL;
+        }
+
+        if (!strcmp(json_text(decision, "status"), "candidate"))
+        {
+            *selected = decision;
+            return data;
+        }
+        checked++;
+        json_decref(decision);
+        json_decref(data);
+    }
+
+    // Missing quotes are distinct from a valid observation without a setup.
+    const char* result = checked ? "Среди проверенных пар подходящих условий нет." : "Свежие котировки недоступны.";
+    json_t* message = json_sprintf("%s%s Проверено пар %zu из %zu. Можно попросить «Следующий сигнал» позже.",
+                                   ctx->demo ? "Синтетические данные. " : "", result, checked, count);
+    if (message)
+    {
+        json_object_set_new(plan, "text", message);
+    }
+    return NULL;
+}
+
 static json_t* analyze(struct market_request* ctx, market_renderer render, json_t* plan)
 {
     const char* op = json_text(plan, "op");
@@ -215,20 +278,70 @@ static json_t* analyze(struct market_request* ctx, market_renderer render, json_
 
     json_t* data = json_incref(json_object_get(plan, "snapshot"));
     bool stored = data != NULL;
-    if (!data)
+    if (stored && !ctx->demo && strcmp(json_text(json_object_get(data, "instrument"), "mode"), "direct"))
     {
-        ctx->frame = json_integer_value(json_object_get(plan, "frame"));
-        data = read_snapshot(ctx, json_text(plan, "symbol"), json_text(plan, "interval"));
-    }
-    if (!data)
-    {
-        return json_pack("{s:s,s:O}", "text", "Снимок недоступен. Проверь инструмент и источник.", "signal_request", plan);
+        json_decref(data);
+        return json_pack("{s:s}", "text", "Эта карточка из другого источника. Запроси свежий сигнал.");
     }
 
-    json_t* decision = json_incref(json_object_get(plan, "decision"));
+    json_t* decision = NULL;
+    int64_t next_draft = 0;
+    if (!data)
+    {
+        if (!dialog_stage(ctx->db, ctx->config, ctx->job, ctx->stopping, &next_draft, "Проверяю котировки…"))
+        {
+            return NULL;
+        }
+        ctx->frame = json_integer_value(json_object_get(plan, "frame"));
+        if (json_object_get(plan, "pairs"))
+        {
+            data = next_signal(ctx, plan, &decision);
+            if (!data)
+            {
+                json_t* message = json_object_get(plan, "text");
+                return message ? json_pack("{s:O}", "text", message) : NULL;
+            }
+        }
+        else
+        {
+            data = read_snapshot(ctx, json_text(plan, "symbol"), json_text(plan, "interval"), !strcmp(op, "backtest"));
+        }
+    }
+    if (!strcmp(op, "scan") && strcmp(json_text(data, "reason"), "ready"))
+    {
+        // A missing price cannot satisfy the watch threshold.
+        json_object_del(plan, "side");
+    }
+    if (!data)
+    {
+        const char* source = ctx->demo ? "Демо" : "Binance Spot";
+        json_t* warning = json_sprintf("%s · %s · %s\nСнимок недоступен. Проверь инструмент и источник. Сигнал не рассчитан.",
+                                       source, json_text(plan, "symbol"), json_text(plan, "interval"));
+        return json_pack("{s:o,s:O}", "text", warning, "signal_request", plan);
+    }
+
+    if (!dialog_stage(ctx->db, ctx->config, ctx->job, ctx->stopping, &next_draft, "Проверяю условия стратегии…"))
+    {
+        json_decref(decision);
+        json_decref(data);
+        return NULL;
+    }
+    if (stored)
+    {
+        decision = json_incref(json_object_get(plan, "decision"));
+    }
     if (!decision)
     {
         decision = market_decide(data, &market_default_rules, json_array_size(json_object_get(data, "candles")), false);
+    }
+
+    bool compact = !ctx->demo || json_is_true(json_object_get(plan, "compact"));
+    if (compact && !stored && (!strcmp(op, "signal") || !strcmp(op, "scan")) &&
+        json_object_set_new(decision, "compact", json_true()))
+    {
+        json_decref(decision);
+        json_decref(data);
+        return NULL;
     }
 
     json_t* input = json_pack("{s:O,s:O,s:s}", "market", data, "decision", decision, "op", op);
@@ -267,13 +380,17 @@ static json_t* analyze(struct market_request* ctx, market_renderer render, json_
     }
     else
     {
+        if (!dialog_stage(ctx->db, ctx->config, ctx->job, ctx->stopping, &next_draft, "Собираю результаты анализа…"))
+        {
+            goto cleanup;
+        }
         reply = render(ctx->db, ctx->config, ctx->job, ctx->stopping, input);
     }
     if (!reply || json_object_set(reply, "signal_request", plan) ||
         json_object_set(reply, "decision", decision) ||
         (!stored && json_object_set(reply, "market_snapshot", data)) ||
         (replay && json_object_set(reply, "replay", replay)) ||
-        (explanation && json_object_set(reply, "usage", json_object_get(explanation, "usage"))))
+        (json_object_get(explanation, "usage") && json_object_set(reply, "usage", json_object_get(explanation, "usage"))))
     {
         json_decref(reply);
         reply = NULL;
@@ -294,9 +411,16 @@ json_t* market_reply(PGconn* db, const struct atlas_config* config, const struct
     const char* enabled = getenv("ENABLE_MARKET_DEMO");
     const char* mode = getenv("ATLAS_MARKET_TRANSPORT");
     bool demo = !mode || !strcmp(mode, "fixture");
+    const char* transport = getenv("TELEGRAM_TRANSPORT");
     const char* text = json_text(job->event, "text");
-    bool disabled = (enabled && strcmp(enabled, "true")) || (!demo && strcmp(mode, "direct"));
-    if (disabled && (!strcmp(json_text(job->event, "kind"), "scan") || !strcmp(json_text(job->event, "kind"), "paper")))
+    bool disabled = (enabled && strcmp(enabled, "true")) || (!demo && strcmp(mode, "direct")) ||
+                    (demo && transport && !strcmp(transport, "direct"));
+    if (disabled && !strcmp(json_text(job->event, "kind"), "scan"))
+    {
+        return json_pack("{s:s,s:{s:s}}", "text", "Источник котировок отключён. Сигнал не рассчитан. Проверь /watch.",
+                         "signal_request", "op", "scan");
+    }
+    if (disabled && !strcmp(json_text(job->event, "kind"), "paper"))
     {
         return json_pack("{s:{s:s}}", "signal_request", "op", "local");
     }
@@ -327,7 +451,7 @@ json_t* market_reply(PGconn* db, const struct atlas_config* config, const struct
         return json_pack("{s:s}", "text", "Пример — /market BTCUSDT 1h. Интервалы — 15m, 1h, 4h.");
     }
 
-    json_t* data = read_snapshot(&ctx, pair, interval);
+    json_t* data = read_snapshot(&ctx, pair, interval, false);
     if (!data)
     {
         return json_pack("{s:s}", "text", "Снимок недоступен. Проверь инструмент и источник. Данные не использованы.");

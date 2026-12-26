@@ -22,6 +22,7 @@ def report(port, number):
     text = payload["text"]
     assert payload["chat_id"] == OWNER and payload["message_thread_id"] == 5
     assert "Проверка" in text and "UTC" in text and "demo-openai" not in text
+    assert "Котировки — демо" in text and "Защита TP/SL" in text
     assert sql(f"SELECT count(*) FROM outbox WHERE job_id={key} AND kind='local.sendMessage'") == "1"
     return text
 

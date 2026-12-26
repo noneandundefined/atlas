@@ -1,7 +1,7 @@
 """Private signal, replay, scanner and manual portfolio end-to-end."""
 from pathlib import Path
 
-from integration import callback, message, post, reply_for, sql, wait_for, worker
+from integration import CHAT, callback, check_home, message, post, reply_for, sql, wait_for, worker
 from lessons import content
 from office_tests import media
 from planning import identifier, press, scheduled, send, tick
@@ -40,32 +40,51 @@ def run(port, directory=None):
         say(0, "/timezone UTC")
         say(1, "/quiet off")
         say(55, "/start")
-        assert "Подходящих условий нет" in press(port, 1955, 1956, "Проверить рынок", topic=TOPIC)
+        check_home(reply_for(1955)[1])
+        assert "Подходящих условий нет" in say(56, "Проверить рынок")
         flat = say(2, "Покажи сигнал по FLATUSDT")
         assert "Подходящих условий нет" in flat and "1h" not in flat
         for n, pair in enumerate(["HALT", "STALE", "SHORT", "GAP", "MISS"], 3):
             assert "Недостаточно данных" in say(n, "/signal "+pair+"USDT")
         assert "недоступен" in say(8, "/signal BADUSDT")
         assert "Примеры" in say(9, "/signal HACK/ABC 5m")
+        assert post(port, message(1970, text="/signal SLOWUSDT", message_thread_id=TOPIC)) == 200
+        wait_for("SELECT count(*) FROM jobs WHERE update_id=1970 AND draft_id IS NOT NULL", "1")
+        draft = int(sql("SELECT draft_id FROM jobs WHERE update_id=1970"))
+        assert post(port, {"update_id": 1971, "stopped_message_generation":
+                           {"chat": CHAT, "message_thread_id": TOPIC, "draft_id": draft}}) == 200
+        wait_for("SELECT state FROM jobs WHERE update_id=1970", "cancelled")
         down = signal(10, "ETHUSDT")
+        assert sql("SELECT count(*) FROM outbox o JOIN jobs j ON j.id=o.job_id WHERE "
+                   "j.update_id=1970 AND o.kind IN ('local.sendPhoto','local.sendMessage')") == "0"
+        assert sql(f"SELECT count(DISTINCT payload->>'draft_id') FROM outbox WHERE job_id={down[0]} "
+                   "AND kind LIKE '%Draft'") == "1"
         assert all(s in down[1]["caption"] for s in ("ШОРТ", "ДЕМО", "Цель TP", "стоп SL", "обнови сигнал"))
         assert not any(term in down[1]["caption"] for term in ("1h", "горизонт", "15 минут", "Срок входа"))
         assert "Подготовить заявку" not in str(down[1])
         if directory:
             (Path(directory)/"signal-eth.png").write_bytes(content(down))
-        assert "ИИ выделил риск" in tap(11, down, "💡 Объяснить")
+        assert "Стандартное пояснение" in tap(11, down, "💡 Объяснить")
         assert "Историческая проверка" in press(port, 1911, 1912, "📊 Проверить на истории", topic=TOPIC)
         assert sql(f"SELECT count(*) FROM market_runs WHERE mode='backtest' AND source_job={down[0]} "
                    "AND jsonb_array_length(execution->'log')=60") == "1"
         paper = say(13, "/paper ETHUSDT")
         assert "виртуальное наблюдение" in paper and "Виртуальный вход" in paper
-        assert "Историческая проверка" in say(14, "/backtest UPUSDT")
+        report = say(14, "/backtest UPUSDT")
+        assert "проверка — 260 свечей" in report and "Отдельная проверка — 130 свечей" in report
+        assert sql("SELECT jsonb_array_length(snapshot->'candles'),jsonb_array_length(execution->'log') "
+                   "FROM market_runs r JOIN jobs j ON j.id=r.job_id WHERE j.update_id=1914") == "300|260"
         assert sql("SELECT count(*) FROM market_runs r JOIN jobs j ON j.id=r.job_id "
                    "WHERE r.mode='paper' AND j.update_id=1913") == "1"
         assert sql("SELECT count(*) FROM spot_accounts") == "0"
         assert "виртуальный вход" in say(50, "/history paper")
         assert "итог в тиках" in say(51, "/history backtest")
         assert "Нет записей" in say(52, "/history real")
+        assert post(port, message(1972, text="/report day", message_thread_id=TOPIC)) == 200
+        snapshot = media(1972)
+        assert "бэктестов" in snapshot[1]["caption"], snapshot[1]
+        assert sql("SELECT count(*) FROM report_snapshots s, jsonb_array_elements_text(s.data->'details') line "
+                   f"WHERE job_id={snapshot[0]} AND line LIKE 'Бэктест %демо%UPUSDT%тиков%'") == "1"
         assert "пропущен" in say(53, "/paper FLATUSDT")
         assert sql("SELECT bool_and(period_end_ms>period_start_ms AND decision->>'strategy'='trend' "
                    "AND decision->>'version'='1' AND execution_policy IS NOT NULL AND execution IS NOT NULL) "
@@ -112,6 +131,18 @@ def run(port, directory=None):
         assert sql(f"SELECT reason FROM jobs WHERE update_id={not_hit}") == "scan_silent"
         assert "отключено" in say(60, f"/unwatch {under}")
 
+        outage = identifier(say(61, "/watch OUTAGEUSDT 1h выше 1"))
+        failed = scan(outage)
+        alert = reply_for(failed)[1]["text"]
+        assert "OUTAGEUSDT" in alert and "недоступен" in alert and "Порог" not in alert
+        silent = scan(outage)
+        assert sql(f"SELECT reason FROM jobs WHERE update_id={silent}") == "scan_silent"
+        assert sql("SELECT count(*) FROM jobs j WHERE "
+                   f"j.update_id IN ({failed},{silent}) AND (EXISTS (SELECT FROM market_runs WHERE job_id=j.id) "
+                   "OR EXISTS (SELECT FROM walt_intents WHERE job_id=j.id))") == "0"
+        assert "отключено" in say(62, f"/unwatch {outage}")
+        print("A09: watch outage, one notice, no synthetic substitution or order", flush=True)
+
         assert "Укажи свободный капитал" in say(30, "/size BTCUSDT 95000 94000 1")
         assert "свободные средства" in say(31, "/capital 1000")
         assert "шаг" in say(32, "/size BTCUSDT 95000.005 94000 1")
@@ -134,7 +165,7 @@ def run(port, directory=None):
         assert "Решение пропустить" in say(47, "/history")
         assert "Решение пропустить" not in send(port, 1981, "/history", topic=81)
         assert sql("SELECT count(*) FROM model_usage m JOIN jobs j ON m.job_id=j.id "
-                   "WHERE j.update_id BETWEEN 1900 AND 1981") == "1"
+                   "WHERE j.update_id BETWEEN 1900 AND 1981") == "0"
         space = sql(f"SELECT space_id FROM market_runs WHERE job_id={up[0]}")
         say(48, "/forget")
         press(port, 1948, 1949, "Очистить память", topic=TOPIC)

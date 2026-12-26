@@ -28,10 +28,71 @@ static struct
     bool denied;
 } pending;
 
+// A browser may follow the same redirect twice. Keep only a short-lived
+// receipt, independent of the authorization code, verifier and tokens.
+static struct
+{
+    char state[65];
+    char ticket[65];
+    char message[1024];
+    time_t expires;
+} receipt;
+
+static bool encode(char out[65], const unsigned char* input, int size);
+
 static const char* field(json_t* data, const char* key)
 {
     const char* value = json_string_value(json_object_get(data, key));
     return value ? value : "";
+}
+
+static void private_response(chttpx_response_t* response)
+{
+    if (cHTTPX_HeaderAdd(response, "Cache-Control", "no-store") != cHTTPX_OK ||
+        cHTTPX_HeaderAdd(response, "Referrer-Policy", "no-referrer") != cHTTPX_OK ||
+        cHTTPX_HeaderAdd(response, "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'") != cHTTPX_OK)
+    {
+        cHTTPX_ResponseCleanup(response);
+        *response = cHTTPX_ResError(500, "Callback unavailable");
+    }
+}
+
+static chttpx_response_t notice(int status, const char* message)
+{
+    return cHTTPX_ResBinary(status, "text/plain; charset=utf-8", (const unsigned char*)message, strlen(message));
+}
+
+void walt_login_finish(const char* message)
+{
+    if (!message || !*message || strlen(message) >= sizeof(receipt.message))
+    {
+        message = "Не удалось подтвердить вход. Проверь подключение в разделе «Интеграции» в Telegram.";
+    }
+    pthread_mutex_lock(&guard);
+    memcpy(receipt.message, message, strlen(message) + 1);
+    pthread_mutex_unlock(&guard);
+}
+
+static void login_result(chttpx_request_t* request, chttpx_response_t* response)
+{
+    const char* ticket = cHTTPX_Query(request, "ticket");
+    pthread_mutex_lock(&guard);
+    if (!ticket || !*ticket || receipt.expires <= time(NULL) || strcmp(receipt.ticket, ticket))
+    {
+        *response = notice(400, "Срок показа результата истёк. Проверь подключение в «Интеграциях» в Telegram.");
+    }
+    else if (receipt.message[0])
+    {
+        *response = notice(200, receipt.message);
+    }
+    else
+    {
+        *response = cHTTPX_ResHtml(200, "<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\">"
+                                        "<meta http-equiv=\"refresh\" content=\"2\"><title>Wallet MCP</title>"
+                                        "<p>Ответ Wallet получен. Проверяю доступ… Страница обновится сама.</p></html>");
+    }
+    pthread_mutex_unlock(&guard);
+    private_response(response);
 }
 
 static void callback(chttpx_request_t* request, chttpx_response_t* response)
@@ -41,26 +102,43 @@ static void callback(chttpx_request_t* request, chttpx_response_t* response)
     const char* issuer = cHTTPX_Query(request, "iss");
     const char* error = cHTTPX_Query(request, "error");
 
+    bool valid = state && *state && (!issuer || !strcmp(issuer, REAL_ORIGIN REAL_PATH)) &&
+                 (error ? *error && !code : code && *code && strlen(code) < sizeof(pending.code));
+    char location[96] = "/wallet-result?ticket=";
     pthread_mutex_lock(&guard);
-    bool valid = state && *state && pending.deadline > time(NULL) && !pending.code[0] &&
-                 !pending.denied && !strcmp(pending.state, state) &&
-                 (!issuer || !strcmp(issuer, REAL_ORIGIN REAL_PATH));
-    if (valid && error)
+    time_t now = time(NULL);
+    if (valid && pending.deadline > now && !pending.code[0] && !pending.denied && !strcmp(pending.state, state))
     {
-        pending.denied = true;
-        valid = false;
+        pending.denied = error != NULL;
+        if (!error)
+        {
+            memcpy(pending.code, code, strlen(code) + 1);
+        }
+        memcpy(receipt.state, pending.state, sizeof(receipt.state));
+        receipt.expires = now + 180;
     }
-    if (valid && code && *code && strlen(code) < sizeof(pending.code))
+    bool received = valid && receipt.expires > now && !strcmp(state, receipt.state);
+    if (received)
     {
-        memcpy(pending.code, code, strlen(code) + 1);
+        memcpy(location + strlen(location), receipt.ticket, sizeof(receipt.ticket));
+    }
+    pthread_mutex_unlock(&guard);
+
+    if (received)
+    {
+        *response = cHTTPX_ResMessage(303, "Wallet MCP");
+        if (cHTTPX_HeaderAdd(response, "Location", location) != cHTTPX_OK)
+        {
+            cHTTPX_ResponseCleanup(response);
+            *response = notice(500, "Проверь результат подключения в Telegram.");
+        }
     }
     else
     {
-        valid = false;
+        *response = notice(400, "Ссылка устарела или не подходит для этого входа. Открой последнюю ссылку из бота. "
+                                "Если прошло больше трёх минут, напиши «Подключи Wallet».");
     }
-
-    pthread_mutex_unlock(&guard);
-    *response = cHTTPX_ResJson(valid ? 200 : 400, "{\"accepted\":%s}", valid ? "true" : "false");
+    private_response(response);
 }
 
 bool walt_listen(chttpx_app_t* app)
@@ -78,7 +156,16 @@ bool walt_listen(chttpx_app_t* app)
     }
 
     chttpx_router_t router = cHTTPX_RoutePathPrefix(server, "");
-    return cHTTPX_Get(&router, "/callback", callback) && cHTTPX_AppStart(app) == cHTTPX_OK;
+    return cHTTPX_Get(&router, "/callback", callback) &&
+           cHTTPX_Get(&router, "/wallet-result", login_result) && cHTTPX_AppStart(app) == cHTTPX_OK;
+}
+
+bool walt_login_ready(void)
+{
+    pthread_mutex_lock(&guard);
+    bool ready = pending.code[0] || pending.denied || pending.deadline <= time(NULL);
+    pthread_mutex_unlock(&guard);
+    return ready;
 }
 
 json_t* walt_request(struct walt_client* c, struct http_request* request)
@@ -92,6 +179,10 @@ json_t* walt_request(struct walt_client* c, struct http_request* request)
     request->progress = c->alive;
     request->context = c->context;
     struct http_response r = http_post(request);
+    if (r.transport_error || r.cancelled || r.status == 429 || r.status >= 500)
+    {
+        c->login_stage = "unavailable";
+    }
     if (r.status == 404 && request->mcp && c->session[0])
     {
         c->lost_session = true;
@@ -219,10 +310,23 @@ static json_t* submit(struct walt_client* c, const char* name, json_t* fields)
     return response;
 }
 
+static bool matching_scope(const struct walt_client* c, const char* scope)
+{
+    if (!c->trading)
+    {
+        return !strcmp(scope, WALT_READ);
+    }
+
+    // Walt's trading grant already includes read access. Accept its explicit
+    // spelling too, without accepting a missing, partial or unrelated grant.
+    return !strcmp(scope, WALT_TRADE) || !strcmp(scope, WALT_READ " " WALT_TRADE) ||
+           !strcmp(scope, WALT_TRADE " " WALT_READ);
+}
+
 static bool exchange(struct walt_client* c, json_t* fields)
 {
+    c->login_stage = "token";
     json_t* tokens = submit(c, "token_endpoint", fields);
-    const char* scope = c->trading ? WALT_TRADE : WALT_READ;
     json_int_t ttl = json_integer_value(json_object_get(tokens, "expires_in"));
     const char* token = field(tokens, "access_token");
     if (tokens && c->tokens && !json_object_get(tokens, "refresh_token"))
@@ -234,7 +338,15 @@ static bool exchange(struct walt_client* c, json_t* fields)
         }
     }
 
-    if (strcasecmp(field(tokens, "token_type"), "Bearer") || strcmp(field(tokens, "scope"), scope) ||
+    if (tokens && !matching_scope(c, field(tokens, "scope")))
+    {
+        c->login_stage = "scope";
+        c->revoked = true;
+        json_decref(tokens);
+        return false;
+    }
+
+    if (json_object_get(tokens, "error") || strcasecmp(field(tokens, "token_type"), "Bearer") ||
         !*token || strlen(token) > 8192 || !*field(tokens, "refresh_token") ||
         strspn(token, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~+/=") != strlen(token) ||
         ttl < 1 || ttl > 86400)
@@ -273,6 +385,7 @@ bool walt_authorize(struct walt_client* c)
     }
     if (pending.denied || pending.deadline <= time(NULL))
     {
+        c->login_stage = pending.denied ? "denied" : "expired";
         c->revoked = true;
     }
     if (fields || c->revoked)
@@ -312,11 +425,13 @@ static bool encode(char out[65], const unsigned char* input, int size)
 
 static json_t* challenge(struct walt_client* c)
 {
-    unsigned char bytes[96];
+    unsigned char bytes[128];
     unsigned char hash[32];
     unsigned int length = 0;
     char check[65];
+    OPENSSL_cleanse(&receipt, sizeof(receipt));
     if (RAND_bytes(bytes, sizeof(bytes)) != 1 || !encode(pending.verifier, bytes, 48) ||
+        !encode(receipt.ticket, bytes + 96, 32) ||
         !encode(pending.state, bytes + 48, 48) ||
         EVP_Digest(pending.verifier, 64, hash, &length, EVP_sha256(), NULL) != 1 ||
         length != sizeof(hash) || !encode(check, hash, 32))
@@ -335,7 +450,7 @@ static json_t* challenge(struct walt_client* c)
 json_t* walt_connect(struct walt_client* c, bool trading)
 {
     c->trading = trading;
-    if ((trading && !c->fixture) || !discover(c))
+    if ((trading && !c->allow_trading) || !discover(c))
     {
         return json_pack("{s:s}", "error", "discovery");
     }
@@ -348,7 +463,7 @@ json_t* walt_connect(struct walt_client* c, bool trading)
         return json_pack("{s:s}", "error", "pkce");
     }
 
-    if (!c->fixture)
+    if (!c->fixture || c->interactive)
     {
         json_t* query = form(params);
         json_decref(params);
@@ -356,7 +471,7 @@ json_t* walt_connect(struct walt_client* c, bool trading)
                                             json_string_value(query))
                              : NULL;
         json_decref(query);
-        return json_pack("{s:o}", "link", link);
+        return json_pack("{s:o,s:b}", "link", link, "trade", trading);
     }
 
     // Only the isolated emulator can substitute an OAuth consent screen.
@@ -389,11 +504,24 @@ void walt_clear(struct walt_client* c, bool revoke)
 
     pthread_mutex_lock(&guard);
     OPENSSL_cleanse(&pending, sizeof(pending));
+    // A disconnected account must not leave a successful receipt visible.
+    // Preserve a failed attempt long enough to show why the login failed.
+    if (revoke || (c->authorized && !c->login_job))
+    {
+        OPENSSL_cleanse(&receipt, sizeof(receipt));
+    }
     pthread_mutex_unlock(&guard);
     json_decref(c->tokens);
     json_decref(c->discovery);
     json_decref(c->client_id);
     json_decref(c->prepared);
     json_decref(c->catalog);
-    *c = (struct walt_client){.fixture = c->fixture, .alive = c->alive, .context = c->context};
+    *c = (struct walt_client){
+        .fixture = c->fixture,
+        .interactive = c->interactive,
+        .allow_trading = c->allow_trading,
+        .allow_auto = c->allow_auto,
+        .alive = c->alive,
+        .context = c->context,
+    };
 }

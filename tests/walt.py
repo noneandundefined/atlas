@@ -1,15 +1,18 @@
 """Private Walt requests over the production worker/executor boundary, fixtures only."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import http.client
 import json
 import os
 import signal
 import subprocess
 import time
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import urlopen
 
 from integration import BIN, BOT, ENV, OWNER, callback, message, post, reply_for, sql, wait_for, worker
 from planning import identifier, press, send
+from smoke import request
 
 TOPIC = 93
 POLICY = "policy BTC-USDC 3 10 40 200 2 20 30 50"
@@ -22,8 +25,11 @@ def fixture(**flags):
 
 
 @contextmanager
-def executor(mode):
-    env = dict(ENV, TRADING_MODE=mode, WALT_TRANSPORT="fixture", REQUEST_TIMEOUT_MS="1500")
+def executor(mode, transport="fixture"):
+    assert transport in ("fixture", "fixture_callback")
+    env = dict(ENV, TRADING_MODE=mode, WALT_TRANSPORT=transport, REQUEST_TIMEOUT_MS="1500")
+    if transport == "fixture_callback" and mode in ("confirm", "auto"):
+        env["EXTERNAL_WRITES"] = "true"
     env.pop("TELEGRAM_WEBHOOK_SECRET", None)
     with subprocess.Popen([os.path.join(BIN, "trade-executor")], env=env) as process:
         try:
@@ -36,7 +42,140 @@ def executor(mode):
                 assert process.wait(timeout=8) == 0
 
 
+def receipt(path):
+    client = http.client.HTTPConnection("127.0.0.1", 8765, timeout=4)
+    try:
+        client.request("GET", path)
+        response = client.getresponse()
+        assert response.status == 303, response.status
+        location = response.getheader("Location")
+        assert location.startswith("/wallet-result?ticket=")
+        assert response.getheader("Cache-Control") == "no-store"
+        assert response.getheader("Referrer-Policy") == "no-referrer"
+        body = response.read().decode()
+        for key, value in parse_qsl(urlsplit(path).query):
+            assert value not in location and value not in body
+        return location
+    finally:
+        client.close()
+
+
+def check_receipt(location, expected):
+    status, page = request(8765, location)
+    assert status == 200 and page.decode() == expected
+    assert "fixture_bearer" not in expected and "fixture_refresh" not in expected
+
+
+def oauth_callback(port):
+    topic = 850
+
+    def consent(intro):
+        assert "perps.readonly" in intro and "/walt account" not in intro and "успешно" not in intro
+        url = urlsplit(intro.splitlines()[-1])
+        assert (url.scheme, url.netloc, url.path) == ("http", "emulator:8090", "/walt/consent")
+        query = dict(parse_qsl(url.query))
+        assert query["scope"] == "perps.readonly"
+        with urlopen("http://emulator:8090/walt/consent", json.dumps(query).encode(), timeout=4) as response:
+            return "/callback?" + urlencode(json.load(response))
+
+    def notice(number):
+        return (" FROM updates u JOIN jobs j USING(bot_id,update_id) JOIN outbox x ON x.job_id=j.id "
+                "JOIN external_operations e ON e.job_id=j.id AND e.operation=x.kind "
+                "WHERE x.kind='local.sendMessage' AND u.event->>'login_job'="
+                f"(SELECT id::text FROM jobs WHERE update_id={number})")
+
+    def delivered(number, success=True, thread=topic):
+        wait_for("SELECT e.state" + notice(number), "simulated")
+        expected = "walt_connected" if success else "walt_login_failed"
+        assert sql("SELECT u.event->>'kind'" + notice(number)) == expected
+        assert sql("SELECT walt_connection_current(u)" + notice(number)) == "t"
+        payload = json.loads(sql("SELECT x.payload" + notice(number)))
+        assert payload["chat_id"] == OWNER and payload.get("message_thread_id") == thread
+        assert ("Walt успешно подключён" in payload["text"]) == success
+        assert "Эмулятор" in payload["text"]
+        assert sql("SELECT count(*)" + notice(number)) == "1"
+        return payload["text"]
+
+    with worker(), worker("--fast"), executor("readonly", "fixture_callback"):
+        fixture()
+        direct = sql("SELECT walt_login_message(true,false)")
+        assert "Walt успешно подключён" in direct and "только для чтения" in direct
+        assert "демо" not in direct.lower() and "эмулятор" not in direct.lower()
+        path = consent(send(port, 85001, "/walt connect", topic=topic))
+        assert request(8765, path.replace("state=", "state=x"))[0] == 400
+        assert request(8765, path + "&iss=wrong")[0] == 400
+        assert "Жду подтверждения" in send(port, 85002, "/walt account", topic=topic)
+        assert sql("SELECT count(*)" + notice(85001)) == "0"
+        before = fixture().get("exchanges", 0)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(receipt, [path] * 5))
+        assert len(set(results)) == 1
+        check_receipt(results[0], delivered(85001))
+        assert receipt(path) == results[0] and fixture()["exchanges"] == before + 1
+        assert request(8765, results[0] + "invalid")[0] == 400
+        assert "120.25 USDT" in send(port, 85003, "/walt account", topic=topic)
+        assert "другой области" in send(port, 85004, "/walt account", topic=topic+1)
+        assert "отключено локально" in send(port, 85005, "/walt disconnect", topic=topic)
+        assert request(8765, results[0])[0] == 400
+        assert request(8765, path)[0] == 400
+        assert sql("SELECT walt_connection_current(u)" + notice(85001)) == "f"
+
+        send(port, 85006, "/mcp", topic=topic)
+        path = consent(press(port, 85006, 85007, "🔌 Подключить Wallet", topic=topic))
+        assert request(8765, results[0])[0] == 400
+        receipt(path)
+        delivered(85007)
+        assert sql("SELECT count(*)" + notice(85001)) == "1"
+
+        fixture(wrong_scope=True)
+        path = consent(send(port, 85008, "/walt connect", topic=topic))
+        location = receipt(path)
+        failure = delivered(85008, False)
+        assert "права" in failure
+        check_receipt(location, failure)
+        assert sql("SELECT connected_space IS NULL FROM walt_executors") == "t"
+        fixture()
+        old = consent(send(port, 85009, "/walt connect", topic=topic))
+        path = consent(send(port, 85010, "/walt connect", topic=topic))
+        assert request(8765, old)[0] == 400
+        state = dict(parse_qsl(urlsplit(path).query))["state"]
+        assert request(8765, path + "&error=access_denied")[0] == 400
+        denied = receipt("/callback?" + urlencode({"state": state, "error": "access_denied"}))
+        failure = delivered(85010, False)
+        assert "не выдал разрешение" in failure
+        check_receipt(denied, failure)
+        assert sql("SELECT count(*)" + notice(85009)) == "0"
+
+        path = consent(send(port, 85011, "/walt connect", topic=topic))
+        sql("UPDATE walt_settings SET login_until=now() WHERE login_job=(SELECT id FROM jobs WHERE update_id=85011)")
+        location = receipt(path)
+        wait_for("SELECT count(*) FROM walt_executors WHERE checked_at>(SELECT login_until FROM walt_settings "
+                 "WHERE login_job=(SELECT id FROM jobs WHERE update_id=85011))+interval '1 second'", "1")
+        assert sql("SELECT count(*)" + notice(85011)) == "0"
+        assert "Не удалось подтвердить" in request(8765, location)[1].decode()
+        assert "Нет активного" in send(port, 85012, "/walt account", topic=topic)
+
+        path = consent(send(port, 85013, "/walt connect", topic=topic))
+        send(port, 85014, "/forget", topic=topic)
+        press(port, 85014, 85015, "Очистить память", topic=topic)
+        wait_for("SELECT count(*) FROM walt_executors WHERE checked_at>(SELECT received_at FROM updates "
+                 "WHERE update_id=85015)+interval '1 second'", "1")
+        assert request(8765, path)[0] == 400
+        assert sql("SELECT count(*)" + notice(85013)) == "0"
+
+        plain = message(85016, text="Подключи Walt")
+        del plain["message"]["message_thread_id"]
+        assert post(port, plain) == 200
+        path = consent(reply_for(85016)[1]["text"])
+        receipt(path)
+        delivered(85016, thread=None)
+        assert sql("SELECT count(*) FROM outbox WHERE payload::text ~ 'fixture_(bearer|confirm|refresh)_'") == "0"
+        print("walt: asynchronous OAuth from chat and integrations, one owner notice, scope, denial and expiry ok", flush=True)
+
+
 def run(port):
+    oauth_callback(port)
+
     def say(i, text):
         return send(port, 2200+i, "/walt "+text, topic=TOPIC)
 
@@ -67,7 +206,7 @@ def run(port):
             assert "отозван" in say(4, "connect")
             fixture(short=True)
             intro = say(5, "connect")
-            assert all(x in intro for x in ("120.25 USDT", "perps.readonly", "100000", "99991", "99500.1", "ДЕМО"))
+            assert all(x in intro for x in ("Walt успешно подключён", "120.25 USDT", "perps.readonly", "100000", "99991", "99500.1", "ДЕМО"))
             assert "980001" not in intro and fixture()["refreshes"] >= 1
             assert "другой области" in send(port, 2281, "/walt account", topic=94)
             fixture(lost_session=True)

@@ -1,5 +1,6 @@
 #include "providers/policy.h"
 #include "providers/local.h"
+#include "providers/tooken.h"
 
 #include <curl/curl.h>
 #include <stdlib.h>
@@ -106,7 +107,7 @@ static bool headers_valid(json_t* headers, const char* auth)
 static const char* options[] = {
     "name", "protocol", "base_url", "auth", "header", "headers", "local", "method", "models_method",
     "prompt_field", "reply_field", "delta_field", "error_field", "usage_field", "input_field", "output_field",
-    "max_tokens", "stream", "adapter", "system_field", "tools", "history_field"};
+    "max_tokens", "stream", "adapter", "system_field", "tools", "history_field", "image_model", "vision", "speech_model"};
 
 static bool valid_option(const char* key, json_t* value)
 {
@@ -117,7 +118,7 @@ static bool valid_option(const char* key, json_t* value)
             continue;
         }
 
-        if (!strcmp(key, "local") || !strcmp(key, "stream") || !strcmp(key, "tools"))
+        if (!strcmp(key, "local") || !strcmp(key, "stream") || !strcmp(key, "tools") || !strcmp(key, "vision"))
         {
             return json_is_boolean(value);
         }
@@ -141,6 +142,11 @@ static bool valid_option(const char* key, json_t* value)
         if (!strcmp(key, "name") || !strcmp(key, "base_url"))
         {
             return strlen(text) <= 240 && !strpbrk(text, "\r\n");
+        }
+
+        if (!strcmp(key, "image_model") || !strcmp(key, "speech_model"))
+        {
+            return strlen(text) <= 160 && provider_path(text);
         }
 
         if (strstr(key, "method"))
@@ -307,6 +313,11 @@ bool provider_configure(json_t* profile)
     const char* base = json_text(profile, "base_url");
     const char* protocol = json_text(profile, "protocol");
     json_t* entry = provider_entry(base, protocol);
+    if (provider_direct() && tooken_enabled() && !tooken_profile(entry))
+    {
+        json_decref(entry);
+        return false;
+    }
 
     if (!entry && !provider_direct() && provider_address(base))
     {

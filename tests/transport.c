@@ -14,6 +14,25 @@ static bool collect(void* context, const char* text)
     return true;
 }
 
+static void json_output(void)
+{
+    json_t* profile = json_pack("{s:s,s:s,s:s}", "protocol", "chat_completions",
+                                "model", "deepseek-v4.1-flash-1214", "base_url", "https://tooken.club/v1");
+    json_t* body = protocol_request(profile, "current", false, "Return JSON", NULL);
+    assert(body && !json_object_get(body, "response_format"));
+    assert(protocol_json_output(profile, body));
+    assert(!strcmp(json_text(json_object_get(body, "response_format"), "type"), "json_object"));
+    json_decref(body);
+
+    assert(!json_object_set_new(profile, "model", json_string("another-model")));
+    body = json_object();
+    assert(protocol_json_output(profile, body) && !json_object_size(body));
+    assert(!json_object_set_new(profile, "base_url", json_string("https://api.deepseek.com")));
+    assert(protocol_json_output(profile, body) && json_object_get(body, "response_format"));
+    json_decref(body);
+    json_decref(profile);
+}
+
 static void native_tools(void)
 {
     const char* formats[] = {"chat_completions", "responses", "anthropic", "gemini"};
@@ -70,6 +89,17 @@ static void protocols(json_t* profile)
         assert(!provider_generate(profile, "Привет", &stream));
         assert(!strcmp(buffer, "Привет! Это ответ локального эмулятора Atlas."));
 
+        if (strcmp(types[i], "json"))
+        {
+            buffer[0] = 0;
+            json_t* memory = json_pack("{s:{s:s},s:[{s:s,s:s}],s:s}", "notes", "project", "test project",
+                                       "history", "question", "previous", "answer", "reply", "digest", "summary");
+            struct provider_turn turn = {.system = "ATLAS_TEST_HISTORY", .memory = memory, .buffered = true};
+            assert(memory && !provider_turn(profile, "current", &stream, &turn));
+            assert(!strcmp(buffer, "context ok"));
+            json_decref(memory);
+        }
+
         buffer[0] = 0;
         assert(!json_object_set_new(profile, "model", json_string("no-stream")));
         assert(!provider_probe(profile));
@@ -97,6 +127,7 @@ static void protocols(json_t* profile)
 int main(void)
 {
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+    json_output();
     native_tools();
     assert(!provider_address("http://gateway.example.org"));
     assert(!provider_address("https://127.0.0.1"));
@@ -109,8 +140,17 @@ int main(void)
     assert(selected);
     assert(!json_object_set_new(selected, "secret_ref", json_string("fixture-default")));
     json_t* profile = json_copy(selected);
+    // Test the unknown state separately from explicitly configured media.
+    assert(!json_object_del(profile, "vision"));
     protocols(profile);
     json_decref(profile);
+
+    assert(!json_object_set_new(selected, "model", json_string("demo-openai")));
+    assert(!provider_probe(selected));
+    json_t* media = json_object_get(selected, "capabilities");
+    assert(json_is_true(json_object_get(media, "vision")));
+    assert(json_is_true(json_object_get(media, "images")));
+    assert(json_is_true(json_object_get(media, "audio")));
 
     const char* models[] = {"bad-key", "no-access", "unknown", "quota", "wrong-address", "offline", "malformed"};
     const char* errors[] = {"key", "access", "model", "quota", "address", "network", "format"};

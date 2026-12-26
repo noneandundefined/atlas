@@ -30,7 +30,7 @@ static size_t lookup(const char* text)
 bool memory_handles(const char* action, const char* text)
 {
     return !strcmp(action, "memory_clear") || !strcmp(action, "memory_keep") ||
-           (!*action && (!strcmp(text, "/memory") || !strcmp(text, "/forget") ||
+           (!*action && (!strcmp(text, "/memory") || !strcmp(text, "/forget") || !strcmp(text, "/recall_post") ||
                          lookup(text) < sizeof(commands) / sizeof(commands[0])));
 }
 
@@ -48,10 +48,10 @@ static json_t* notice(const char* text)
 static json_t* describe(json_t* memory)
 {
     json_t* notes = json_object_get(memory, "notes");
-    json_t* text = json_sprintf("Проект «%s» · эта тема и подключение\n"
+    json_t* text = json_sprintf("Проект «%s» · эта тема и подключение\nОбращение — %s\n"
                                 "Предпочтение — %s\nЦель — %s\nРедакционное правило — %s\n"
                                 "Сводка ранних сообщений — %s\nПоследние сообщения",
-                                note(memory, "project"), note(notes, "preference"),
+                                note(memory, "project"), note(notes, "owner_name"), note(notes, "preference"),
                                 note(notes, "goal"), note(notes, "policy"), note(memory, "digest"));
     size_t i;
     json_t* turn;
@@ -68,7 +68,8 @@ static json_t* describe(json_t* memory)
         text = more;
     }
 
-    json_t* result = text ? json_sprintf("%s\n\n/project · /prefer · /goal · /policy · /forget",
+    json_t* result = text ? json_sprintf("%s\n\nИзмени запись фразой «Запомни, пиши кратко» или «Моя цель — …». "
+                                         "Для удаления напиши «Очисти память».",
                                          json_string_value(text))
                           : NULL;
     json_decref(text);
@@ -85,6 +86,13 @@ json_t* memory_reply(const char* action, const char* text, json_t* selection, js
     if (!strcmp(action, "memory_keep"))
     {
         return notice("Память сохранена.");
+    }
+
+    if (!strcmp(text, "/recall_post"))
+    {
+        const char* draft = json_string_value(json_object_get(memory, "last_post"));
+        return json_pack("{s:s,s:{s:s}}", "text", draft ? draft : "Черновик уже недоступен.",
+                         "memory", "operation", "view");
     }
 
     if (!strcmp(action, "memory_clear"))
@@ -125,7 +133,8 @@ json_t* memory_reply(const char* action, const char* text, json_t* selection, js
         return notice(commands[i].example);
     }
 
-    json_t* message = project ? json_sprintf("Текущий проект — %s.", value) : json_string("Запись обновлена. Просмотри память через /memory.");
+    json_t* message = project ? json_sprintf("Текущий проект — %s.", value)
+                              : json_string("Запись обновлена. Чтобы посмотреть её, спроси «Что ты помнишь?».");
     return message ? json_pack("{s:o,s:[],s:{s:s,s:s}}", "text", message, "buttons", "memory",
                                "operation", commands[i].operation, "value", value)
                    : NULL;

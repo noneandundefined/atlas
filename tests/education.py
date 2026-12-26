@@ -1,5 +1,5 @@
 """Education is installed as a separately compiled native SDK module."""
-from integration import sql, worker
+from integration import check_home, reply_for, sql, worker
 from planning import send, press
 
 
@@ -26,9 +26,17 @@ def run(port):
         assert sql("SELECT count(DISTINCT tool) FROM tool_calls t JOIN jobs j ON t.job_id=j.id "
                    "WHERE status=0 AND j.update_id BETWEEN 1401 AND 1408") == "3"
         assert "отключён" in command(9, "/disable education")
+        command(15, "/start")
+        check_home(reply_for(1415)[1])
+        command(17, "/modules")
+        assert "/study" not in str(reply_for(1417)[1])
         assert "отключена" in command(10, "/quiz комиссии")
         assert "Редакция" in command(11, "/editor")
         assert command(12, "/echo test") == "test"
         assert "Пробный запуск" in command(13, "/preview education комиссии")
         assert "включена" in press(port, 1413, 1414, "Включить версию", topic=72)
+        command(16, "/start")
+        check_home(reply_for(1416)[1])
+        command(18, "/modules")
+        assert "/study" in str(reply_for(1418)[1]["reply_markup"])
         print("education: three tools, exact fees, rounding, overflow rejection, preview and isolation ok", flush=True)

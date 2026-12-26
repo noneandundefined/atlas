@@ -13,25 +13,32 @@ CFLAGS ?= -O2 -g
 LDLIBS := $(shell pkg-config --libs $(PKGS)) -pthread -ldl -lyaml
 SOURCES := $(shell find src tests include examples -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null)
 REGISTRY := src/core/registry.c src/core/workflow.c src/core/dispatch.c src/integrations/mcp.c src/integrations/access.c
-PROVIDERS := src/providers/local.c src/providers/policy.c src/providers/protocol.c src/providers/adapter.c src/providers/budget.c
+PROVIDERS := src/providers/local.c src/providers/policy.c src/providers/protocol.c src/providers/adapter.c src/providers/budget.c src/providers/tooken.c src/storage/seal.c src/integrations/mcp_access.c
 CORE := src/core/config.c src/integrations/telegram.c src/modules/setup/setup.c $(PROVIDERS) src/integrations/http.c
-GATEWAY := src/apps/gateway.c src/storage/db.c src/integrations/bot_api.c $(CORE)
+BOT_API := src/integrations/bot_api.c src/integrations/markdown.c src/integrations/buttons.c
+GATEWAY := src/apps/gateway.c src/storage/db.c $(BOT_API) $(CORE)
 MARKET := src/modules/market/market.c src/modules/market/candles.c src/modules/market/strategy.c src/modules/market/replay.c src/integrations/spot.c
-WORKER := src/apps/worker.c $(MARKET) src/apps/learning.c src/modules/editorial/editorial.c src/integrations/channel.c src/modules/office/office.c src/integrations/office.c src/apps/automation.c src/modules/materials/materials.c src/core/memory.c src/apps/tools.c src/storage/db.c src/integrations/bot_api.c src/core/config.c src/modules/setup/setup.c $(PROVIDERS) src/integrations/http.c src/integrations/dialog.c $(REGISTRY) \
-          src/modules/initiative/review.c
+WORKER := src/apps/worker.c $(MARKET) src/apps/learning.c src/modules/editorial/editorial.c src/integrations/channel.c src/modules/office/office.c src/integrations/office.c src/apps/automation.c src/modules/materials/materials.c src/core/memory.c src/apps/tools.c src/storage/db.c $(BOT_API) src/core/config.c src/modules/setup/setup.c $(PROVIDERS) src/integrations/http.c src/integrations/dialog.c $(REGISTRY) \
+          src/modules/initiative/review.c src/apps/content.c src/apps/mcp_setup.c src/integrations/mcp_oauth.c src/integrations/research.c
 LIB := $(CHTTPX)/libchttpx.so
 RPATH := -Wl,-rpath,'$$ORIGIN/../$(CHTTPX)'
 
 .PHONY: build fmt-check test smoke
-build: $(OUT)/gateway $(OUT)/worker $(OUT)/scheduler $(OUT)/trade-executor
+build: $(OUT)/gateway $(OUT)/worker $(OUT)/scheduler $(OUT)/trade-executor $(OUT)/telegram-poll
+
+POLLER := src/apps/telegram_poll.c $(BOT_API) src/core/config.c src/integrations/http.c
+$(OUT)/telegram-poll: $(POLLER) $(filter %.h,$(SOURCES)) Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(POLLER) $(LDFLAGS) $(LDLIBS) -o $@
 
 TRADE := src/apps/trade_executor.c src/integrations/walt/oauth.c src/integrations/walt/client.c \
-         src/storage/db.c src/integrations/bot_api.c src/core/config.c src/integrations/http.c
+	src/modules/market/strategy.c src/modules/market/candles.c src/integrations/walt/signal.c \
+         src/storage/db.c $(BOT_API) src/core/config.c src/integrations/http.c
 $(OUT)/trade-executor: $(TRADE) $(filter %.h,$(SOURCES)) $(LIB) Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(TRADE) $(LDFLAGS) -L$(CHTTPX) $(RPATH) -lchttpx $(LDLIBS) -o $@
 
-SCHEDULER := src/apps/scheduler.c src/storage/db.c src/integrations/bot_api.c src/core/config.c src/integrations/http.c
+SCHEDULER := src/apps/scheduler.c src/storage/db.c $(BOT_API) src/core/config.c src/integrations/http.c
 $(OUT)/scheduler: $(SCHEDULER) $(filter %.h,$(SOURCES)) Makefile
 	mkdir -p $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(SCHEDULER) $(LDFLAGS) $(LDLIBS) -o $@
@@ -58,16 +65,28 @@ $(OUT)/market-test: tests/market.c src/modules/market/candles.c src/modules/mark
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) tests/market.c src/modules/market/candles.c src/modules/market/strategy.c src/modules/market/replay.c $(LDFLAGS) -ljansson -o $@
 
-$(OUT)/bot-api-test: tests/bot_api.c src/integrations/bot_api.c src/integrations/bot_api.h src/integrations/http.h Makefile
+$(OUT)/bot-api-test: tests/bot_api.c $(BOT_API) $(filter %.h,$(SOURCES)) Makefile
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) tests/bot_api.c src/integrations/bot_api.c $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) tests/bot_api.c $(BOT_API) $(LDFLAGS) -ljansson -o $@
 
-test: $(OUT)/unit $(OUT)/market-test $(OUT)/bot-api-test
+$(OUT)/poll-test: tests/poll.c $(POLLER) $(filter %.h,$(SOURCES)) Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) tests/poll.c $(BOT_API) src/core/config.c $(LDFLAGS) $(LDLIBS) -o $@
+
+test: $(OUT)/unit $(OUT)/market-test $(OUT)/bot-api-test $(OUT)/poll-test
 	$(OUT)/unit
 	$(OUT)/market-test
 	$(OUT)/bot-api-test
+	$(OUT)/poll-test
 
-.PHONY: test-transport test-direct
+.PHONY: test-transport test-direct test-tooken test-mcp
+test-mcp: build examples
+	python3 tests/mcp_setup.py
+
+test-tooken: build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) tests/tooken.c $(filter-out src/integrations/http.c,$(CORE)) $(LDFLAGS) $(LDLIBS) -o $(OUT)/tooken
+	python3 tests/tooken.py $(OUT)/tooken
+
 test-direct: build examples
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) tests/direct.c $(CORE) $(LDFLAGS) $(LDLIBS) -o $(OUT)/direct
 	python3 tests/direct.py $(OUT)/direct
@@ -96,6 +115,9 @@ education:
 	cp $(EDUCATION)/*.json build/modules/education/
 
 examples: education
+	@mkdir -p build/modules/project
+	$(CC) $(WARN) $(CFLAGS) -fPIC -shared -Iinclude src/modules/project/module.c -ljansson -o build/modules/project/module.so
+	cp src/modules/project/*.json examples/echo/text.json build/modules/project/
 	@mkdir -p build/modules/echo build/modules/lesson build/modules/remote
 	$(CC) $(WARN) -fPIC -shared -Iinclude examples/codec.c -o build/codec.so
 	$(CC) $(WARN) -fPIC -shared -Iinclude examples/echo/module.c -o build/modules/echo/module.so
@@ -140,6 +162,10 @@ handoff:
 	python3 scripts/handoff_check.py
 
 .PHONY: release-check release-tsan
+.PHONY: telegram-setup telegram-up telegram-down telegram-ps telegram-check
+telegram-setup telegram-up telegram-down telegram-ps telegram-check:
+	python3 scripts/telegram_setup.py $(patsubst telegram-%,%,$@)
+
 release-check:
 	python3 scripts/release_check.py
 

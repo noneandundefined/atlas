@@ -35,6 +35,39 @@ static bool price(json_t* entry, const char* key, json_int_t* value)
     return true;
 }
 
+const char* budget_media(const json_t* profile, const char* model, const char* rate, json_int_t spent, json_int_t* cost)
+{
+    *cost = 0;
+    if (!provider_direct() || json_is_true(json_object_get(profile, "local")))
+    {
+        return NULL;
+    }
+
+    json_int_t ceiling;
+    if (!limit("ATLAS_TURN_MICROUSD", 0, &ceiling) || !ceiling)
+    {
+        return "disabled_budget";
+    }
+
+    const char* file = getenv("ATLAS_MODEL_PRICES");
+    json_t* rates = file && *file ? json_load_file(file, JSON_REJECT_DUPLICATES, NULL) : NULL;
+    const char* error = "tariff";
+    size_t i;
+    json_t* entry;
+    json_array_foreach(rates, i, entry)
+    {
+        if (!strcmp(model, json_text(entry, "model")) &&
+            !strcmp(json_text(profile, "base_url"), json_text(entry, "base_url")) &&
+            price(entry, rate, cost) && *cost > 0)
+        {
+            error = spent >= 0 && *cost <= ceiling - spent ? NULL : "budget";
+            break;
+        }
+    }
+    json_decref(rates);
+    return error;
+}
+
 static bool prices(struct model_budget* budget, const json_t* profile)
 {
     if (!provider_direct() || json_is_true(json_object_get(profile, "local")))
@@ -54,6 +87,7 @@ static bool prices(struct model_budget* budget, const json_t* profile)
         {
             matched = price(entry, "input_microusd_per_1000", &budget->input_price) &&
                       price(entry, "output_microusd_per_1000", &budget->output_price);
+            budget->rate_estimated = json_is_true(json_object_get(entry, "estimated"));
             break;
         }
     }
@@ -64,7 +98,7 @@ static bool prices(struct model_budget* budget, const json_t* profile)
 
 bool budget_account(struct model_budget* budget, json_int_t input, json_int_t output)
 {
-    budget->estimated = !input || !output;
+    budget->estimated = budget->rate_estimated || !input || !output;
     if (!input)
     {
         input = budget->input_limit;
@@ -92,8 +126,20 @@ bool budget_prepare(struct model_budget* budget, const json_t* profile, const js
     size_t bytes = json_dumpb(body, NULL, 0, JSON_COMPACT);
     if (!bytes || bytes > 256 * 1024 ||
         !limit("ATLAS_TURN_TOKENS", 32768, &budget->token_limit) ||
-        !limit("ATLAS_TURN_MICROUSD", 0, &budget->max_cost) || !prices(budget, profile))
+        !limit("ATLAS_TURN_MICROUSD", 0, &budget->max_cost))
     {
+        return false;
+    }
+
+    if (!prices(budget, profile))
+    {
+        budget->missing_rate = true;
+        return false;
+    }
+
+    if (!budget->max_cost && (budget->input_price || budget->output_price))
+    {
+        budget->disabled = true;
         return false;
     }
 

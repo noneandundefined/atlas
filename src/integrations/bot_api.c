@@ -1,4 +1,6 @@
 #include "integrations/bot_api.h"
+#include "integrations/buttons.h"
+#include "integrations/markdown.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +19,8 @@ bool bot_api_remote(void)
 
 bool bot_api_publishing(void)
 {
-    return bot_api_remote() && setting("PUBLISH_MODE", "approval") && setting("EXTERNAL_WRITES", "true");
+    return bot_api_remote() && setting("EXTERNAL_WRITES", "true") &&
+           (setting("PUBLISH_MODE", "approval") || setting("PUBLISH_MODE", "auto"));
 }
 
 enum
@@ -104,5 +107,65 @@ struct http_response bot_api_call(const char* method, const struct http_request*
     {
         call.telegram_form = true;
     }
-    return http_post(&call);
+
+    bool caption = !strcmp(method, "sendPhoto") || !strcmp(method, "sendDocument") || !strcmp(method, "editMessageCaption");
+    bool text = !strcmp(method, "sendMessage") || !strcmp(method, "editMessageText") || !strcmp(method, "sendMessageDraft");
+    if (call.get || !call.body || (!caption && !text))
+    {
+        return http_post(&call);
+    }
+
+    // Keep outbox data, conversation history and the streamed buffer intact.
+    call.body = json_copy(request->body);
+    if (!call.body || !telegram_buttons(call.body) ||
+        (!call.literal_caption && !telegram_markdown(call.body, caption)))
+    {
+        json_decref(call.body);
+        return (struct http_response){.invalid = true};
+    }
+
+    struct http_response response = http_post(&call);
+    json_decref(call.body);
+    return response;
+}
+
+struct http_response bot_api_edit_text(const struct http_request* request, json_int_t message_id,
+                                       bool allow_send, enum bot_api_edit* mode)
+{
+    *mode = BOT_API_EDIT_REQUESTED;
+    struct http_request edit = *request;
+    edit.url = "http://emulator:8090/editMessageText";
+    edit.body = json_copy(request->body);
+    if (message_id <= 0 || !edit.body || json_object_set_new(edit.body, "message_id", json_integer(message_id)))
+    {
+        json_decref(edit.body);
+        return (struct http_response){.invalid = true};
+    }
+
+    json_object_del(edit.body, "message_thread_id");
+    struct http_response response = bot_api_call("editMessageText", &edit);
+    json_decref(edit.body);
+
+    // Never send another copy on an ambiguous outcome or a rate limit.
+    const char* reason = json_string_value(json_object_get(response.body, "description"));
+    if (response.transport_error || response.status != 400 || !reason ||
+        !json_is_false(json_object_get(response.body, "ok")) ||
+        json_integer_value(json_object_get(response.body, "error_code")) != 400)
+    {
+        return response;
+    }
+
+    if (strstr(reason, "message is not modified"))
+    {
+        *mode = BOT_API_EDIT_UNCHANGED;
+    }
+    else if (allow_send && (strstr(reason, "message to edit not found") || strstr(reason, "message can't be edited") ||
+                            strstr(reason, "there is no text in the message to edit")))
+    {
+        *mode = BOT_API_EDIT_FALLBACK;
+        json_decref(response.body);
+        return bot_api_call("sendMessage", request);
+    }
+
+    return response;
 }
