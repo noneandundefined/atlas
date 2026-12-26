@@ -146,17 +146,30 @@ def integration():
     passed(f"Версия {version}, повторная миграция и восстановление заданий проверены")
 
     step("Резервная копия и восстановление в пустую БД")
+    restore_check()
+    passed("Совпали количества миграций, заданий, ожидающих заданий, ответов и внешних операций")
+
+
+def restore_check():
+    # Later suites start workers that can consume the capacity test's last
+    # update. Seed an independent pending job after all workers have exited.
+    pending = """SELECT enqueue(987650068,987650069,
+        '{"kind":"text","topic_id":1,"update_id":1,"text":"restore check"}'::jsonb,1)"""
+    if query("atlas_test", pending) != "t":
+        raise RuntimeError("could not enqueue the restore test update")
+    counts = ("SELECT (SELECT count(*) FROM atlas_migrations),count(*),"
+              "count(*) FILTER(WHERE state='queued'),(SELECT count(*) FROM outbox),"
+              "(SELECT count(*) FROM external_operations),"
+              "count(*) FILTER(WHERE bot_id=987650068 AND update_id=1 AND state='queued') FROM jobs")
+    before = query("atlas_test", counts)
+    if before.split("|")[-1] != "1":
+        raise RuntimeError("restore test update was not pending at backup")
     db("pg_dump", "-U", "atlas_test", "-Fc", "-f", "/tmp/atlas.dump", "atlas_test")
     db("pg_restore", "--list", "/tmp/atlas.dump")
     db("createdb", "-U", "atlas_test", "-T", "template0", "atlas_restore")
     db("pg_restore", "-U", "atlas_test", "--exit-on-error", "-d", "atlas_restore", "/tmp/atlas.dump")
-    counts = ("SELECT (SELECT count(*) FROM atlas_migrations),count(*),"
-              "count(*) FILTER(WHERE state='queued'),(SELECT count(*) FROM outbox),"
-              "(SELECT count(*) FROM external_operations) FROM jobs")
-    before = query("atlas_test", counts)
-    if before != query("atlas_restore", counts) or int(before.split("|")[2]) < 1:
+    if before != query("atlas_restore", counts):
         raise RuntimeError("restore mismatch")
-    passed("Совпали количества миграций, заданий, ожидающих заданий, ответов и внешних операций")
 
 
 def main():
