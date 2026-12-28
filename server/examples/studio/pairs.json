@@ -1,0 +1,7 @@
+{
+  "calibration": ["R01", "R05", "R06", "pipe"],
+  "validation": ["R02", "R03", "R04", "chart", "towers"],
+  "near_copies": ["palette_and_caption", "mirror", "tempo", "camera"],
+  "different": ["native", "pullback", "track", "numbers"],
+  "seed": 99331
+}

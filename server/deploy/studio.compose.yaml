@@ -1,0 +1,43 @@
+# Optional overlay. This volume contains private media. Only the renderer writes.
+services:
+  gateway:
+    environment:
+      ATLAS_STUDIO: "true"
+  studio:
+    image: atlas-runtime:local
+    build: .
+    command: ["worker", "--studio"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: db
+      PGUSER: atlas
+      PGDATABASE: atlas
+      OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:?set owner ID}
+      TELEGRAM_BOT_ID: ${TELEGRAM_BOT_ID:?set bot ID}
+      TELEGRAM_WEBHOOK_SECRET: studio_local_dispatch_only
+      ATLAS_STUDIO_TELEGRAM_BYTES: ${ATLAS_STUDIO_TELEGRAM_BYTES:-45000000}
+      TRADING_MODE: "off"
+      EXTERNAL_WRITES: "false"
+      PUBLISH_MODE: draft
+    volumes: [studio:/studio]
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 4
+    mem_limit: 2g
+    pids_limit: 192
+    stop_grace_period: 15s
+  worker:
+    environment: &studio_settings
+      ATLAS_STUDIO: "true"
+      ATLAS_STUDIO_TELEGRAM_BYTES: ${ATLAS_STUDIO_TELEGRAM_BYTES:-45000000}
+      ATLAS_STUDIO_UPLOAD_MS: ${ATLAS_STUDIO_UPLOAD_MS:-90000}
+    volumes: [studio:/studio:ro]
+  fast:
+    environment: *studio_settings
+    volumes: [studio:/studio:ro]
+volumes:
+  studio:

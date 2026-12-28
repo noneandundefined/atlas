@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Concept",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-E]$"
+    },
+    "mechanic": {
+      "enum": [
+        "explainer",
+        "coins",
+        "scales",
+        "hands",
+        "rewind",
+        "audit",
+        "receipt",
+        "chart",
+        "towers",
+        "pipe"
+      ]
+    },
+    "opening": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    },
+    "task": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "start": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "proof": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "hook": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "metrics": {
+      "type": "object"
+    },
+    "score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    }
+  },
+  "required": [
+    "v",
+    "id",
+    "mechanic",
+    "opening",
+    "task",
+    "start",
+    "proof",
+    "hook",
+    "reason",
+    "fingerprint",
+    "metrics",
+    "score"
+  ],
+  "additionalProperties": false
+}

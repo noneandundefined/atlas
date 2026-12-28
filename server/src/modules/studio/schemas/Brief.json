@@ -1,0 +1,372 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Brief",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "source_version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+    "observed_at": {"type": "string", "format": "date-time", "maxLength": 35},
+    "checked_at": {"type": "string", "format": "date-time", "maxLength": 35},
+    "mechanic": {
+      "enum": [
+        "explainer",
+        "coins",
+        "scales",
+        "hands",
+        "rewind",
+        "audit",
+        "receipt",
+        "chart",
+        "towers",
+        "pipe"
+      ]
+    },
+    "inputs": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"subject": {"enum": ["investments", "shares", "bonds"]}},
+          "required": ["subject"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "title": {"type": "string", "minLength": 1, "maxLength": 48},
+            "scenes": {
+              "type": "array", "minItems": 2, "maxItems": 6,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "heading": {"type": "string", "minLength": 1, "maxLength": 32},
+                  "line": {"type": "string", "minLength": 1, "maxLength": 78},
+                  "visual": {"enum": ["invest","company","dividend","price","risk","compare","time","process","idea","result","bond","portfolio"]}
+                },
+                "required": ["heading","line","visual"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["title", "scenes"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "wins": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 15
+            },
+            "losses": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 15
+            },
+            "gain_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999999
+            },
+            "loss_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999999
+            },
+            "order": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "win",
+                  "loss"
+                ]
+              },
+              "minItems": 2,
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "wins",
+            "losses",
+            "gain_minor",
+            "loss_minor"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "steps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "target_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999999999
+            }
+          },
+          "required": [
+            "steps",
+            "target_minor"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 999999
+              },
+              "minItems": 5,
+              "maxItems": 5
+            },
+            "original": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 999999
+              },
+              "minItems": 5,
+              "maxItems": 5
+            },
+            "answer": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            }
+          },
+          "required": [
+            "rows",
+            "original",
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^P[1-9][0-9]?$"
+                  },
+                  "amount_minor": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 999999
+                  }
+                },
+                "required": [
+                  "id",
+                  "amount_minor"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 6,
+              "maxItems": 6
+            }
+          },
+          "required": [
+            "rows"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prices": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 99999999
+              },
+              "minItems": 3,
+              "maxItems": 30
+            },
+            "cut": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 29
+            }
+          },
+          "required": [
+            "prices",
+            "cut"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "heights": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 99999
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z]$"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "heights",
+            "labels"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "total_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 99999999
+            },
+            "fee_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 99999999
+            }
+          },
+          "required": [
+            "total_minor",
+            "fee_minor"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "seconds": {
+      "type": "integer",
+      "minimum": 8,
+      "maximum": 30
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "topic": {
+      "enum": [
+        "trading",
+        "savings"
+      ]
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "profile": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "auto": {
+      "type": "boolean"
+    },
+    "mascot": {
+      "type": "boolean"
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      },
+      "minItems": 0,
+      "maxItems": 30
+    },
+    "published": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      },
+      "minItems": 0,
+      "maxItems": 30
+    },
+    "feedback": {
+      "type": "object",
+      "maxProperties": 60,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      },
+      "additionalProperties": {
+        "enum": [
+          "like_opening",
+          "repeat",
+          "boring",
+          "too_much_text"
+        ]
+      }
+    },
+    "audio": {
+      "enum": [
+        "music",
+        "silent",
+        "speech"
+      ]
+    },
+    "owner_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64},
+    "track": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    },
+    "opening": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    },
+    "locked": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "facts",
+          "music",
+          "mascot",
+          "opening"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 4
+    }
+  },
+  "dependentSchemas": {
+    "owner_sha256": {"required": ["audio"], "properties": {"audio": {"const": "music"}}}
+  },
+  "required": [
+    "v",
+    "mechanic"
+  ],
+  "additionalProperties": false
+}

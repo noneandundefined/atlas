@@ -1,0 +1,72 @@
+services:
+  emulator:
+    image: atlas-emulator:${ATLAS_TEST_TAG:-local}
+    environment:
+      ATLAS_TEST_UPLOADS: "1"
+    build:
+      context: ..
+      target: emulator
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090')"]
+      interval: 1s
+      retries: 20
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: atlas_test
+      POSTGRES_USER: atlas_test
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ["postgres", "-c", "log_parameter_max_length_on_error=0"]
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "atlas_test", "-d", "atlas_test", "-h", "127.0.0.1"]
+      interval: 1s
+      timeout: 2s
+      retries: 25
+  check:
+    image: atlas-check:${ATLAS_TEST_TAG:-local}
+    tmpfs:
+      - /run/atlas-seal
+    build:
+      context: ..
+      target: builder
+    depends_on:
+      emulator:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      ATLAS_MARKET_TRANSPORT: fixture
+      CHANNEL_ID: "-1001234567890"
+      ATLAS_KEY_FILE: /tmp/atlas-vault/keys.json
+      ATLAS_MODULE_ROOT: build/modules
+      ATLAS_MODULE_POLICY: examples/policy.json
+      PGUSER: atlas_test
+      PGDATABASE: atlas_test
+    command:
+      - sh
+      - -ec
+      - |
+        psql -Xq -v ON_ERROR_STOP=1 -f tests/upgrade.sql
+        make migrate
+        make migrate
+        psql -Xq -v ON_ERROR_STOP=1 -f tests/walt_controls.sql
+        psql -Xq -v ON_ERROR_STOP=1 -f tests/outlook_numbers.sql
+        python3 tests/feeds_test.py
+        python3 tests/official_feeds_test.py
+        python3 tests/research_test.py
+        python3 tests/market_calendar_test.py
+        python3 tests/comparisons_test.py
+        python3 tests/layouts_test.py
+        python3 tests/study_book_test.py
+        make -s test-transport test-sdk sanitize
+        ATLAS_TEST_BIN=build-asan python3 tests/integration.py
+        ATLAS_TEST_BIN=build-asan make -s test-tooken
+        ATLAS_TEST_BIN=build-asan make -s test-mcp
+        ATLAS_TEST_BIN=build-asan python3 tests/menu_navigation.py
+        ATLAS_TEST_BIN=build-asan python3 tests/web_research.py
+networks:
+  default:
+    internal: true

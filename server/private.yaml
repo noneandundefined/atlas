@@ -1,0 +1,60 @@
+name: atlas-server-private
+
+x-identity: &identity
+  ATLAS_ENV: private
+  OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:?Set OWNER_TELEGRAM_ID}
+  TELEGRAM_BOT_ID: ${TELEGRAM_BOT_ID:?Set TELEGRAM_BOT_ID}
+  PGPASSWORD: ${ATLAS_DB_PASSWORD:?Set a unique database password}
+  ATLAS_TIMEZONE: ${ATLAS_TIMEZONE:-Asia/Yekaterinburg}
+  ATLAS_NOTIFICATIONS: ${ATLAS_NOTIFICATIONS:-false}
+  TELEGRAM_BOT_NAME: ${TELEGRAM_BOT_NAME:?Set bot username without @}
+  CHANNEL_ID: ${CHANNEL_ID:-}
+  ATLAS_NEWS_DIRECT: ${ATLAS_NEWS_DIRECT:-false}
+  AI_DAILY_TOKENS: ${AI_DAILY_TOKENS:-500000}
+  TRADING_MODE: ${TRADING_MODE:-off}
+  EXTERNAL_WRITES: ${EXTERNAL_WRITES:-false}
+  PUBLISH_MODE: ${PUBLISH_MODE:-draft}
+
+x-private: &private
+  environment: *identity
+  secrets: [telegram]
+  networks: [default, outbound]
+
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: ${ATLAS_DB_PASSWORD:?Set a unique database password}
+  keys:
+    environment: *identity
+  migrate:
+    environment: *identity
+  init:
+    environment: *identity
+    secrets: [telegram]
+  emulator:
+    profiles: [offline-only]
+  fixture:
+    profiles: [offline-only]
+  api:
+    <<: *private
+    environment:
+      <<: *identity
+      ATLAS_TELEGRAM_CODE_LOGIN: ${ATLAS_TELEGRAM_CODE_LOGIN:-false}
+    networks: !override [default, outbound]
+  worker:
+    <<: *private
+  scheduler:
+    <<: *private
+  media:
+    <<: *private
+  trade-executor:
+    environment: *identity
+    networks: [default, outbound]
+    ports:
+      - "127.0.0.1:8765:8765"
+
+networks:
+  outbound: {}
+secrets:
+  telegram:
+    file: ${ATLAS_BOT_TOKEN_FILE:?Set path to a private Telegram bot token file}

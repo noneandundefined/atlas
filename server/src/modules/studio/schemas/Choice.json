@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Choice",
+  "oneOf": [
+    {
+      "type": "string",
+      "pattern": "^[A-E]$"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "pick": {
+          "type": "string",
+          "pattern": "^[A-E]$"
+        },
+        "hook": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "tone": {
+          "enum": [
+            "curious",
+            "neutral"
+          ]
+        },
+        "edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "opening": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2
+                }
+              },
+              "required": [
+                "opening"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "mascot": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "mascot"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "pick"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

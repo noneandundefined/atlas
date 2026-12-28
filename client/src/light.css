@@ -1,0 +1,97 @@
+.sign-in .theme-switch {
+    position: fixed;
+    top: calc(var(--safe-top) + 12px);
+    right: 16px;
+    z-index: 1;
+    width: 40px;
+    height: 40px;
+}
+
+:root[data-appearance='light'] {
+    color-scheme: light;
+    --bg: #f6f7f8;
+    --page: #fff;
+    --panel: #fff;
+    --surface: #f3f4f6;
+    --input: #fff;
+    --hover: #eceef0;
+    --line: #dedfe3;
+    --divider: #e4e6e9;
+    --strong-line: #bfc4cb;
+    --text: #191b1f;
+    --muted: #5c626b;
+    --accent: #191b1f;
+    --accent-soft: #e8eaee;
+    --on-accent: #fff;
+    --green: #086c49;
+    --red: #ab352e;
+    --amber: #825306;
+
+    --label: #30343b;
+    --placeholder: #6a6f78;
+    --control-line: #c9cdd3;
+    --control-hover: #959ba4;
+    --link-hover: #000;
+    --primary-hover: #33373e;
+    --danger-line: #ecc3bf;
+    --danger-hover: #d78c85;
+    --danger-tint: #fff1ef;
+    --focus: #444951;
+    --ring: #151a251a;
+    --range-track: var(--strong-line);
+    --scrollbar: #b5bbc2;
+    --shadow: #151a251c;
+    --backdrop: #161a233d;
+    --toast: var(--panel);
+
+    --nav-label: var(--muted);
+    --nav-ink: #484e57;
+    --nav-hover: var(--hover);
+    --nav-active: #e2e5e9;
+    --series-primary: #181c23;
+    --series-secondary: #505965;
+    --series-tertiary: #767e8a;
+}
+
+:root[data-appearance='light'] .brand .wordmark {
+    filter: grayscale(1) invert(1);
+}
+:root[data-appearance='light'] .composer {
+    border-color: var(--control-line);
+    box-shadow: 0 2px 6px #151a2508;
+}
+:root[data-appearance='light'] .composer:hover {
+    border-color: var(--control-hover);
+}
+:root[data-appearance='light'] .composer:focus-within {
+    border-color: var(--focus);
+}
+:root[data-appearance='light'] :is(.model, .chat-input-tools .icon-btn, .sign-feedback, .au-problem) {
+    color: var(--nav-ink);
+}
+:root[data-appearance='light'] :is(.model:hover, .model:has([aria-expanded='true'], :focus-visible), .prose) {
+    color: var(--text);
+}
+:root[data-appearance='light'] .send:not(:disabled):hover {
+    background: var(--primary-hover);
+}
+:root[data-appearance='light'] .chat-file-drop {
+    background: rgb(255 255 255 / 94%);
+    border-color: var(--muted);
+}
+:root[data-appearance='light'] .atlas-options {
+    box-shadow: 0 10px 32px var(--shadow);
+}
+:root[data-appearance='light'] .model-mark {
+    border-color: var(--muted);
+}
+:root[data-appearance='light'] .au-stepper {
+    border-color: var(--control-line);
+}
+:root[data-appearance='light'] .au-stepper:focus-within {
+    border-color: var(--focus);
+}
+:root[data-appearance='light']
+    .au-status:is([data-state='failed'], [data-state='unknown'], [data-state='blocked']) {
+    background: var(--danger-tint);
+}

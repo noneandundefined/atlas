@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FactSet",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "kind": {
+      "enum": ["simulation", "lesson", "model_draft"]
+    },
+    "domain": {
+      "enum": [
+        "explanation",
+        "ledger",
+        "doubling",
+        "transactions",
+        "series",
+        "table",
+        "comparison",
+        "flow"
+      ]
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "currency": {
+      "const": "RUB"
+    },
+    "scale": {
+      "const": 2
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+      },
+      "minItems": 1,
+      "maxItems": 30
+    },
+    "inputs": {
+      "type": "object"
+    },
+    "derived": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "v",
+    "kind",
+    "domain",
+    "scope",
+    "source",
+    "assumptions",
+    "inputs",
+    "derived"
+  ],
+  "if": {"properties":{"domain":{"const":"explanation"}}},
+  "then": {"required":["scenes"], "properties":{"kind":{"enum":["lesson","model_draft"]}}},
+  "else": {"required":["currency","scale"], "properties":{"kind":{"const":"simulation"}}},
+  "additionalProperties": true
+}

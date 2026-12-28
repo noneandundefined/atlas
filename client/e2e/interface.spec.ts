@@ -1,0 +1,117 @@
+import { test, expect, type Page } from '@playwright/test'
+import { button, checkSphere, connect, fits, screenshot } from './session'
+
+async function checkWelcome(page: Page) {
+    await checkSphere(page)
+    await expect(page.getByLabel('Сообщение', { exact: true })).toBeInViewport({ ratio: 1 })
+    await expect(button(page, 'Новый ролик')).toBeInViewport({ ratio: 1 })
+}
+
+test('Тема новости доступна с клавиатуры и на узком экране', async ({ page }) => {
+    const errors = await connect(page, 'web')
+    await page.goto('/#/automations')
+    const topic = page.getByRole('combobox', { name: 'Тема новости' })
+    const menu = page.getByRole('listbox', { name: 'Тема новости' })
+    await expect(topic).toHaveText('Все темы')
+    await topic.press('Enter')
+    await expect(menu.getByRole('option')).toHaveText(['Все темы', 'Ставки', 'Регулирование', 'Рынки'])
+    await expect(menu.getByRole('option', { selected: true })).toHaveText('Все темы')
+    await screenshot(page, 'news-topic')
+    await topic.press('ArrowDown')
+    await topic.press('Escape')
+    await expect(menu).toHaveCount(0)
+    await expect(topic).toBeFocused()
+    await expect(topic).toHaveText('Все темы')
+    await topic.press('Space')
+    await topic.press('ArrowDown')
+    await topic.press('Enter')
+    await expect(topic).toHaveText('Ставки')
+    await page.setViewportSize({ width: 320, height: 640 })
+    await topic.click()
+    await expect(menu).toBeInViewport({ ratio: 1 })
+    await menu.getByRole('option', { name: 'Регулирование' }).click()
+    await expect(topic).toHaveText('Регулирование')
+    await topic.click()
+    await expect(menu.getByRole('option', { selected: true })).toHaveText('Регулирование')
+    await page.getByRole('heading', { name: 'Новое правило' }).click()
+    await expect(menu).toHaveCount(0)
+    await fits(page)
+    expect(errors).toEqual([])
+})
+
+test('Навигация, настройки и узкие экраны', async ({ page, browser }) => {
+    const errors = await connect(page, 'web')
+    await checkWelcome(page)
+    await screenshot(page, 'welcome')
+    const draft = page.getByLabel('Сообщение', { exact: true })
+    await draft.fill('Черновик вопроса')
+    await button(page, 'Подключить Tooken Club').click()
+    await expect(page.getByLabel('Ключ Tooken Club')).toBeVisible()
+    await screenshot(page, 'connect-ai')
+    await page.getByRole('link', { name: 'Чат', exact: true }).click()
+    await expect(draft).toHaveValue('Черновик вопроса')
+    await button(page, 'Найти раздел').click()
+    await screenshot(page, 'search')
+    const search = page.getByRole('combobox', { name: 'Название раздела' })
+    await expect(search).toBeFocused()
+    const icons = page.locator('.matches button > svg:first-child')
+    const leftEdges = await icons.evaluateAll((list) =>
+        list.map((el) => Math.round(el.getBoundingClientRect().left)),
+    )
+    expect(new Set(leftEdges).size).toBe(1)
+    await page.keyboard.press('ArrowDown')
+    await expect(page.getByRole('option', { selected: true })).toHaveText('Сделки')
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/#\/trades$/)
+    await page.keyboard.press('Control+k')
+    await search.fill('модели')
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/#\/settings\/ai$/)
+    await page.keyboard.press('Control+k')
+    await search.fill('новый пост')
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/#\/editor\/new$/)
+    for (const [route, name] of [
+        ['settings', 'profile'],
+        ['settings/integrations', 'connections'],
+        ['settings/system', 'system'],
+        ['notes', 'diary'],
+        ['news', 'news'],
+        ['automations', 'automations'],
+        ['studio', 'studio-index'],
+        ['courses', 'courses'],
+    ]) {
+        await page.goto('/#/' + route)
+        await expect(page.locator('main .page > :not(.empty)').first()).toBeVisible()
+        await expect(page.locator('main [aria-busy="true"]')).toHaveCount(0)
+        await fits(page)
+        await screenshot(page, name)
+    }
+    await page.setViewportSize({ width: 375, height: 667 })
+    await button(page, 'Ещё').click()
+    await screenshot(page, 'sections')
+    const links = page.getByRole('dialog').getByRole('link')
+    await expect(links).toHaveCount(12)
+    await expect(links.last()).toBeInViewport({ ratio: 1 })
+    await page.keyboard.press('Escape')
+    expect(errors).toEqual([])
+    const phone = await browser.newPage({ viewport: { width: 375, height: 667 }, isMobile: true, hasTouch: true })
+    const faults = await connect(phone, 'web')
+    await checkWelcome(phone)
+    await fits(phone)
+    await screenshot(phone, 'welcome-mobile')
+    await phone.setViewportSize({ width: 320, height: 568 })
+    await checkWelcome(phone)
+    await fits(phone)
+    await phone.setViewportSize({ width: 667, height: 375 })
+    await checkWelcome(phone)
+    await fits(phone)
+    await phone.setViewportSize({ width: 375, height: 667 })
+    await button(phone, 'Новый ролик').click()
+    await expect(phone.getByRole('heading', { name: 'Новый ролик' })).toBeVisible()
+    await expect(button(phone, 'Все ролики')).toBeHidden()
+    await button(phone, 'Назад - Atlas Studio').click()
+    await expect(phone).toHaveURL(/#\/studio$/)
+    expect(faults).toEqual([])
+    await phone.close()
+})

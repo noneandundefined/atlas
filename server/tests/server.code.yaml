@@ -1,0 +1,12 @@
+services:
+  api:
+    environment:
+      ATLAS_TELEGRAM_CODE_LOGIN: "true"
+  fixture:
+    volumes: [./tests:/checks:ro]
+    command: ["python3", "-B", "/checks/server_code.py", "serve"]
+    healthcheck:
+      test: ["CMD", "curl", "--silent", "--fail", "http://127.0.0.1:8100/ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 20

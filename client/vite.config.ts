@@ -1,0 +1,12 @@
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+const proxy = {
+    '/api/v1/': { target: 'http://127.0.0.1:18080', timeout: 120000 },
+}
+
+export default defineConfig({
+    plugins: [react()],
+    server: { host: '127.0.0.1', proxy },
+    preview: { host: '127.0.0.1', proxy },
+})

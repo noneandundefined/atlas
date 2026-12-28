@@ -1,0 +1,36 @@
+services:
+  oidc:
+    image: atlas-api:${ATLAS_SERVER_TAG:-local}
+    volumes: [./tests:/checks:ro]
+    command: ["python3", "-B", "/checks/server_oidc.py"]
+  emulator:
+    environment:
+      ATLAS_TEST_UPLOADS: "1"
+  api:
+    ports: !reset []
+    networks: !override [default]
+    environment: &test
+      ATLAS_CONTENT_FIXTURE: "true"
+      ATLAS_TIMEZONE: UTC
+      MEDIA_TEST_PREVIEW: "true"
+  media:
+    environment: *test
+  scheduler:
+    environment: *test
+  content-fixture:
+    image: atlas-api:${ATLAS_SERVER_TAG:-local}
+    command: ["python3", "-B", "deploy/server_content_fixture.py"]
+  checks:
+    image: atlas-api:${ATLAS_SERVER_TAG:-local}
+    environment:
+      PGHOST: db
+      PGUSER: atlas
+      PGDATABASE: atlas_server
+      PGPASSWORD: demo-local-network
+      OWNER_TELEGRAM_ID: "8100000001"
+    volumes:
+      - bot:/run/atlas-bot:ro
+      - ./tests:/checks:ro
+      - ./src/server:/contract:ro
+    command: ["python3", "-B", "/checks/server.py"]
+    profiles: [checks]

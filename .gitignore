@@ -5,14 +5,14 @@ build-tsan/
 .env
 .env.*
 !.env.example
-!deploy/local.env.example
+!server/deploy/local.env.example
 *.log
 *.pem
 *.key
 __pycache__/
 local-secrets/
 # Private Telegram screenshots, local design reference only
-docs/references/telegram/*.png
-artifacts/preview/
-output/pdf/atlas-commissions.pdf
-output/video/*.mp4
+server/docs/references/telegram/*.png
+server/artifacts/preview/
+server/output/pdf/atlas-commissions.pdf
+server/output/video/*.mp4

@@ -1,0 +1,100 @@
+.atlas-select {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 42px;
+    padding: 9px 12px;
+    border: 1px solid var(--strong-line);
+    border-radius: var(--radius);
+    background: var(--input);
+    color: var(--text);
+    font-weight: 500;
+    font-size: 14px;
+    text-align: left;
+}
+.atlas-select > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.atlas-select > svg {
+    flex: none;
+    color: var(--muted);
+}
+.atlas-select:not(:disabled):hover,
+.atlas-select[aria-expanded='true'] {
+    border-color: color-mix(in srgb, var(--text) 45%, var(--line));
+    background: var(--panel);
+}
+.atlas-select[aria-expanded='true'] > svg {
+    color: var(--text);
+    transform: rotate(180deg);
+}
+button.atlas-select:focus-visible {
+    outline: 1px solid var(--text);
+    outline-offset: -1px;
+}
+.atlas-options {
+    position: fixed;
+    inset: auto;
+    z-index: 1000;
+    margin: 0;
+    padding: 4px;
+    border: 1px solid var(--strong-line);
+    border-radius: calc(var(--radius) + 2px);
+    box-shadow: 0 10px 32px #0007;
+    background: var(--panel);
+    color: var(--text);
+    font:
+        500 14px / 1.4 'Manrope Variable',
+        system-ui,
+        sans-serif;
+    text-align: left;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--strong-line) transparent;
+}
+.atlas-options [role='option'] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 38px;
+    padding: 8px 10px;
+    border-radius: calc(var(--radius) - 3px);
+    color: color-mix(in srgb, var(--text) 80%, var(--muted));
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    user-select: none;
+}
+.atlas-options [aria-selected='true'] {
+    color: var(--text);
+    font-weight: 650;
+}
+.atlas-options [aria-disabled='true'] {
+    color: var(--muted);
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+.atlas-options [data-active] {
+    background: var(--accent-soft);
+    color: var(--text);
+}
+@media (pointer: coarse) {
+    .atlas-select,
+    .atlas-options [role='option'] {
+        min-height: 44px;
+    }
+}
+@media (forced-colors: active) {
+    .atlas-options [data-active] {
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
+    }
+}

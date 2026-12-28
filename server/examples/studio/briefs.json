@@ -1,0 +1,72 @@
+{
+  "R01": {
+    "mechanic": "coins",
+    "inputs": {"steps": 20, "target_minor": 100000000}
+  },
+  "R02": {
+    "mechanic": "scales",
+    "inputs": {"wins": 7, "losses": 3, "gain_minor": 10000, "loss_minor": 30000}
+  },
+  "R03": {
+    "mechanic": "hands",
+    "inputs": {"wins": 7, "losses": 3, "gain_minor": 10000, "loss_minor": 30000}
+  },
+  "R04": {
+    "mechanic": "rewind",
+    "inputs": {"wins": 7, "losses": 3, "gain_minor": 10000, "loss_minor": 30000}
+  },
+  "R05": {
+    "mechanic": "audit",
+    "inputs": {
+      "rows": [12000, 5500, 19600, 7000, 4600],
+      "original": [12000, 5500, 9600, 7000, 4600],
+      "answer": 3
+    }
+  },
+  "R06": {
+    "mechanic": "receipt",
+    "inputs": {
+      "rows": [
+        {"id": "P1", "amount_minor": 11000},
+        {"id": "P2", "amount_minor": 4900},
+        {"id": "P3", "amount_minor": 6500},
+        {"id": "P4", "amount_minor": 4900},
+        {"id": "P2", "amount_minor": 4900},
+        {"id": "P5", "amount_minor": 8200}
+      ]
+    }
+  },
+  "chart": {
+    "mechanic": "chart",
+    "inputs": {"prices": [98, 99, 102, 97, 96, 98, 103, 101, 103, 101, 99, 98, 101, 106, 108, 110], "cut": 12}
+  },
+  "towers": {
+    "mechanic": "towers",
+    "inputs": {"heights": [28, 54, 93], "labels": ["A", "B", "C"]}
+  },
+  "pipe": {
+    "mechanic": "pipe",
+    "inputs": {"total_minor": 100000, "fee_minor": 3000},
+    "mascot": true
+  },
+  "audit_miss": {
+    "mechanic": "audit",
+    "inputs": {
+      "rows": [14000, 8500, 9000, 6900, 5000],
+      "original": [14000, 8500, 9000, 6000, 5000],
+      "answer": 1
+    }
+  },
+  "break_even": {
+    "mechanic": "rewind",
+    "inputs": {
+      "wins": 3, "losses": 2, "gain_minor": 20000, "loss_minor": 30000,
+      "order": ["win", "loss", "win", "loss", "win"]
+    }
+  },
+  "savings": {
+    "mechanic": "scales",
+    "topic": "savings",
+    "inputs": {"wins": 4, "losses": 2, "gain_minor": 12000, "loss_minor": 15000}
+  }
+}

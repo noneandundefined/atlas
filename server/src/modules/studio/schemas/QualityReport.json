@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QualityReport",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "minItems": 0,
+      "maxItems": 30
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "minItems": 0,
+      "maxItems": 30
+    },
+    "measurements": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "v",
+    "ok",
+    "checks",
+    "errors",
+    "warnings",
+    "measurements"
+  ],
+  "additionalProperties": true
+}

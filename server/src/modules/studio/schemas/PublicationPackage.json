@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PublicationPackage",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "platform": {
+      "enum": [
+        "telegram",
+        "youtube",
+        "instagram",
+        "tiktok"
+      ]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "visibility": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    }
+  },
+  "required": [
+    "v",
+    "title",
+    "description",
+    "platform",
+    "sha256",
+    "visibility"
+  ],
+  "additionalProperties": true
+}

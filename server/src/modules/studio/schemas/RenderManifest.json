@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RenderManifest",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "engine": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "width": {
+      "enum": [
+        540,
+        1080
+      ]
+    },
+    "height": {
+      "enum": [
+        960,
+        1920
+      ]
+    },
+    "frames": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 900
+    },
+    "fps": {
+      "const": 30
+    },
+    "audio": {
+      "enum": [
+        "music",
+        "silent",
+        "speech"
+      ]
+    },
+    "owner_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64},
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50000000
+    },
+    "duration": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 30
+    },
+    "plan_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  },
+  "required": [
+    "v",
+    "engine",
+    "width",
+    "height",
+    "frames",
+    "fps",
+    "audio",
+    "sha256",
+    "bytes",
+    "duration",
+    "plan_sha256"
+  ],
+  "additionalProperties": true
+}

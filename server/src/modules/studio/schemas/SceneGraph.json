@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SceneGraph",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "objects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "parent": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "geometry": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "material": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "motion": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "anchor": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "visible": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 900
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "mass_minor": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999999
+            },
+            "minItems": 0,
+            "maxItems": 30
+          },
+          "arms": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "required": [
+          "id",
+          "parent",
+          "geometry",
+          "material",
+          "motion",
+          "anchor",
+          "visible"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 2
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "target": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "trigger": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 899
+          },
+          "complete": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 899
+          },
+          "cause": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "effect": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+          },
+          "cancellable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "target",
+          "trigger",
+          "complete",
+          "cause",
+          "effect",
+          "cancellable"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 30
+    },
+    "camera": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "opening": {
+      "enum": [
+        "native",
+        "pullback",
+        "track"
+      ]
+    },
+    "light": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    },
+    "result": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9:_-]{1,120}$"
+    }
+  },
+  "required": [
+    "v",
+    "objects",
+    "actions",
+    "camera",
+    "opening",
+    "light",
+    "result"
+  ],
+  "additionalProperties": false
+}
